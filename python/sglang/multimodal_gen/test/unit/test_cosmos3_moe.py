@@ -10,8 +10,10 @@ from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
     Cosmos3VideoArchConfig,
     _build_cosmos3_param_names_mapping,
 )
+from sglang.multimodal_gen.runtime.loader.rank_local_checkpoint import permute_shape
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_moe import (
+    Cosmos3GroupedExperts,
     Cosmos3MoEConfig,
     Cosmos3SparseMoE,
     cosmos3_route,
@@ -88,7 +90,9 @@ def test_arch_config_rebuilds_mapping_from_use_moe():
 def _reference_route(logits, top_k, activation, bias):
     # Cosmos3PackedSparseMoE.forward (diffusers-cosmos3), routing part.
     logits = logits.to(torch.float32)
-    scores = torch.sigmoid(logits) if activation == "sigmoid" else torch.softmax(logits, -1)
+    scores = (
+        torch.sigmoid(logits) if activation == "sigmoid" else torch.softmax(logits, -1)
+    )
     selection = scores
     if bias is not None:
         selection = (scores if activation == "sigmoid" else logits) + bias
@@ -142,24 +146,37 @@ def test_grouped_experts_match_reference_packed_layout():
         ref.index_add_(0, t_idx, out * w[t_idx, s_idx, None])
 
     # What preprocess_loaded_state_dict hands the model.
-    fake = types.SimpleNamespace(
-        num_experts=E,
-        experts=types.SimpleNamespace(
-            w13_weight=gate_up.transpose(-2, -1).contiguous(),
-            w2_weight=down.transpose(-2, -1).contiguous(),
-        ),
-    )
-    got = Cosmos3SparseMoE._experts_torch(fake, tokens, w, ids)
+    experts = Cosmos3GroupedExperts(E, H, I)
+    experts.w13_weight.data.copy_(gate_up.transpose(-2, -1))
+    experts.w2_weight.data.copy_(down.transpose(-2, -1))
+    got = experts(tokens, w, ids)
     torch.testing.assert_close(got, ref)
+
+
+def test_rank_local_expert_permutation_matches_streaming_transpose():
+    # The rank-local loader (param permutation) and the streaming loader
+    # (preprocess transpose) must hand the grouped GEMM the same layout.
+    E, H, I = 4, 6, 5
+    with torch.device("meta"):
+        experts = Cosmos3GroupedExperts(E, H, I)
+    checkpoint = {
+        "w13_weight": torch.randn(E, H, 2 * I),
+        "w2_weight": torch.randn(E, I, H),
+    }
+    for name, stored in checkpoint.items():
+        param = getattr(experts, name)
+        permutation = param.rank_local_source_permutation
+        assert permute_shape(tuple(stored.shape), permutation) == tuple(param.shape)
+        torch.testing.assert_close(
+            stored.permute(permutation), stored.transpose(-2, -1)
+        )
 
 
 def test_moe_config_validation():
     with pytest.raises(ValueError):
         Cosmos3MoEConfig(num_experts=4, top_k=8, intermediate_size=8)
     with pytest.raises(ValueError):
-        Cosmos3MoEConfig(
-            num_experts=4, top_k=2, intermediate_size=8, activation="relu"
-        )
+        Cosmos3MoEConfig(num_experts=4, top_k=2, intermediate_size=8, activation="relu")
 
 
 # --- sound mRoPE with the 3.5 base compression factor (I4 test values) ---
@@ -178,9 +195,5 @@ def test_sound_mrope_base_tcf_matches_i4_sequence_packing_test():
     four_ids, _ = compute_mrope_position_ids_sound(
         **kwargs, sound_base_temporal_compression_factor=4
     )
-    torch.testing.assert_close(
-        none_ids[0], torch.tensor([4.0, 5.0, 6.0, 7.0])
-    )
-    torch.testing.assert_close(
-        four_ids[0], torch.tensor([4.0, 4.25, 4.5, 4.75])
-    )
+    torch.testing.assert_close(none_ids[0], torch.tensor([4.0, 5.0, 6.0, 7.0]))
+    torch.testing.assert_close(four_ids[0], torch.tensor([4.0, 4.25, 4.5, 4.75]))

@@ -430,6 +430,32 @@ class TestRankLocalSafetensorsRead(unittest.TestCase):
             torch.testing.assert_close(tensor, expected)
             self.assertEqual(tensor.untyped_storage().nbytes(), expected.nbytes)
 
+    def test_reads_permuted_rank_local_shard_from_source_slice(self):
+        # (1, 2, 0) is not its own inverse, so offsets must map back through
+        # the inverse permutation to find the source slice.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            file_path = str(Path(temp_dir) / "model.safetensors")
+            source = torch.arange(60, dtype=torch.bfloat16).reshape(3, 4, 5)
+            save_file({"weight": source}, file_path)
+            permutation = (1, 2, 0)
+            target = source.permute(permutation)
+
+            with safe_open(file_path, framework="pt", device="cpu") as handle:
+                tensor = rank_local_checkpoint.read_fsdp_rank_local_tensor(
+                    [self._source(file_path, "weight", (3, 4, 5))],
+                    {file_path: handle},
+                    global_shape=tuple(target.shape),
+                    local_shape=(2, 3, 2),
+                    global_offset=(1, 2, 1),
+                    transform=None,
+                    source_permutation=permutation,
+                )
+
+            expected = target[1:3, 2:5, 1:3]
+            torch.testing.assert_close(tensor, expected)
+            self.assertTrue(tensor.is_contiguous())
+            self.assertEqual(tensor.untyped_storage().nbytes(), expected.nbytes)
+
     def test_reads_zero_sized_rank_local_shard(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             file_path = str(Path(temp_dir) / "model.safetensors")

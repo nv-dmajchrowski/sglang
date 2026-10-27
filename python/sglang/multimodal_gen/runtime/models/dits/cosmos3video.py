@@ -65,6 +65,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_moe import (
+    Cosmos3GroupedExperts,
     Cosmos3MoEConfig,
     Cosmos3SparseMoE,
 )
@@ -77,6 +78,10 @@ logger = init_logger(__name__)
 
 def is_cosmos_layer(name: str, _module: object) -> bool:
     return is_module_list_entry_in(name, ("layers", "gen_layers"))
+
+
+def is_cosmos_moe_experts(_name: str, module: object) -> bool:
+    return isinstance(module, Cosmos3GroupedExperts)
 
 
 def _can_enable_t1_fused_qk_norm_rope(
@@ -1301,6 +1306,15 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                     "Cosmos3.5 routed experts are replicated across TP ranks; "
                     "use HSDP to shard them."
                 )
+        # The preprocess hook only transposes experts (expressed by their
+        # rank_local_source_permutation) and fuses ModelOpt FP8 shards (which
+        # the rank-local reader rejects), so MoE checkpoints may load rank-locally.
+        self.supports_rank_local_fsdp_load = arch.use_moe
+        if arch.use_moe:
+            # Gathered experts are ~4.5 GiB per Ultra layer: give them their own
+            # FSDP unit and never hold two of them unsharded at once.
+            self._fsdp_shard_conditions = [is_cosmos_layer, is_cosmos_moe_experts]
+            self._fsdp_serial_unshard_conditions = [is_cosmos_moe_experts]
 
         # Language model (UND pathway)
         self.language_model = Cosmos3LanguageModel(
@@ -2086,8 +2100,10 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 (".experts.gate_up_proj", ".experts.down_proj")
             ):
                 # Checkpoint packs experts as [E, H, 2I] / [E, I, H]; the
-                # grouped GEMM wants [E, 2I, H] / [E, H, I], contiguous.
-                tensor = tensor.transpose(-2, -1).contiguous()
+                # grouped GEMM wants [E, 2I, H] / [E, H, I]. Keep a lazy view:
+                # the FSDP loader copies it contiguous per tensor on device, so
+                # no rank holds a host copy of every expert at once.
+                tensor = tensor.transpose(-2, -1)
             target_name, merge_index, num_to_merge = mapping_fn(name)
             if num_to_merge is None:
                 yield target_name, tensor
@@ -2182,6 +2198,10 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         for module in self.modules():
             if isinstance(module, RMSNorm):
                 module.to(target_dtype)
+
+        for module in self.modules():
+            if isinstance(module, Cosmos3GroupedExperts):
+                module.make_weights_contiguous_()
 
         self._maybe_install_step_mixed_precision()
 
