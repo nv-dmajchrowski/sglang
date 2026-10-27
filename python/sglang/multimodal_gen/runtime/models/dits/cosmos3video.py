@@ -64,6 +64,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_moe import (
+    Cosmos3MoEConfig,
+    Cosmos3SparseMoE,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.utils import add_prefix
@@ -242,6 +246,7 @@ def compute_mrope_position_ids_sound(
     device: torch.device,
     base_fps: float = 24.0,
     temporal_compression_factor_sound: int = 1,
+    sound_base_temporal_compression_factor: int | None = None,
 ) -> tuple[torch.Tensor, int | float]:
     """mRoPE position IDs for sound tokens: a (T, 1, 1) grid."""
     return compute_mrope_position_ids_vision(
@@ -253,6 +258,7 @@ def compute_mrope_position_ids_sound(
         fps=sound_latent_fps,
         base_fps=base_fps,
         temporal_compression_factor=temporal_compression_factor_sound,
+        base_temporal_compression_factor=sound_base_temporal_compression_factor,
     )
 
 
@@ -435,6 +441,26 @@ class DomainAwareLinear(nn.Module):
         return torch.bmm(x, weight) + bias.unsqueeze(1)
 
 
+def build_action_io_projector(
+    projector_type: str, input_size: int, output_size: int, num_domains: int
+) -> nn.Module:
+    if projector_type == "domain_aware":
+        return DomainAwareLinear(input_size, output_size, num_domains)
+    if projector_type == "shared_weight_bias":
+        return nn.Linear(input_size, output_size, bias=True)
+    if projector_type == "shared_weight_no_bias":
+        return nn.Linear(input_size, output_size, bias=False)
+    raise ValueError(f"Unsupported action_io_projector_type: {projector_type!r}")
+
+
+def apply_action_io_projector(
+    projector: nn.Module, x: torch.Tensor, domain_id: torch.Tensor
+) -> torch.Tensor:
+    if isinstance(projector, DomainAwareLinear):
+        return projector(x, domain_id)
+    return projector(x)
+
+
 # -----------------------------------------------------------------------------
 # Cosmos3 Timestep Embedder
 # -----------------------------------------------------------------------------
@@ -455,6 +481,7 @@ class Cosmos3TimestepEmbedder(nn.Module):
         timestep_scale: float = 0.001,
         prefix: str = "",
         quant_config: QuantizationConfig | None = None,
+        bias: bool = True,
     ):
         super().__init__()
         self.timestep_scale = timestep_scale
@@ -466,7 +493,7 @@ class Cosmos3TimestepEmbedder(nn.Module):
         self.linear_1 = ReplicatedLinear(
             frequency_embedding_size,
             hidden_size,
-            bias=True,
+            bias=bias,
             quant_config=quant_config,
             prefix=add_prefix("linear_1", prefix),
         )
@@ -474,7 +501,7 @@ class Cosmos3TimestepEmbedder(nn.Module):
         self.linear_2 = ReplicatedLinear(
             hidden_size,
             hidden_size,
-            bias=True,
+            bias=bias,
             quant_config=quant_config,
             prefix=add_prefix("linear_2", prefix),
         )
@@ -606,7 +633,15 @@ def _build_mlp(
     intermediate_size: int,
     prefix: str,
     quant_config: QuantizationConfig | None,
+    moe_config: Cosmos3MoEConfig | None = None,
 ) -> nn.Module:
+    if moe_config is not None:
+        return Cosmos3SparseMoE(
+            hidden_size=hidden_size,
+            moe_config=moe_config,
+            prefix=prefix,
+            quant_config=quant_config,
+        )
     mlp_cls = Cosmos3DenseMLP if hidden_act == "relu2" else Cosmos3GatedMLP
     return mlp_cls(
         hidden_size=hidden_size,
@@ -956,6 +991,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
         layer_idx: int,
         prefix: str = "",
         quant_config: QuantizationConfig | None = None,
+        moe_config: Cosmos3MoEConfig | None = None,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -979,6 +1015,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
             intermediate_size=intermediate_size,
             prefix=add_prefix("mlp", prefix),
             quant_config=quant_config,
+            moe_config=moe_config,
         )
 
     def forward(
@@ -1029,6 +1066,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         supported_attention_backends: set | None = None,
         cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention,
+        moe_config: Cosmos3MoEConfig | None = None,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -1050,6 +1088,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             intermediate_size=intermediate_size,
             prefix=add_prefix("mlp", prefix),
             quant_config=quant_config,
+            moe_config=moe_config,
         )
 
     def forward(
@@ -1115,6 +1154,7 @@ class Cosmos3LanguageModel(nn.Module):
         qk_norm: bool,
         use_k_norm_und_for_gen: bool,
         quant_config: QuantizationConfig | None = None,
+        moe_config: Cosmos3MoEConfig | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -1145,6 +1185,7 @@ class Cosmos3LanguageModel(nn.Module):
                     layer_idx=i,
                     prefix=f"layers.{i}",
                     quant_config=quant_config,
+                    moe_config=moe_config,
                 )
                 for i in range(num_hidden_layers)
             ]
@@ -1233,6 +1274,10 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.temporal_margin = arch.unified_3d_mrope_temporal_modality_margin
         self.sound_latent_fps = arch.sound_latent_fps
         self.temporal_compression_factor_sound = arch.temporal_compression_factor_sound
+        self.sound_base_temporal_compression_factor = (
+            arch.sound_base_temporal_compression_factor
+        )
+        self.enable_input_bias = arch.enable_input_bias
         self.rms_norm_eps = arch.rms_norm_eps
         self.hidden_act = arch.hidden_act
         self.rope_theta = arch.rope_theta
@@ -1255,6 +1300,36 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 f"Cosmos3 SP enabled: sp_size={self.sp_size}, sp_rank={self.sp_rank}"
             )
 
+        self.und_moe_config: Cosmos3MoEConfig | None = None
+        self.gen_moe_config: Cosmos3MoEConfig | None = None
+        if arch.use_moe:
+            if arch.num_experts <= 0 or arch.moe_intermediate_size <= 0:
+                raise ValueError(
+                    "Cosmos3.5 use_moe requires num_experts and "
+                    "moe_intermediate_size in the transformer config."
+                )
+            self.und_moe_config = Cosmos3MoEConfig(
+                num_experts=arch.num_experts,
+                top_k=arch.num_experts_per_tok,
+                intermediate_size=arch.moe_intermediate_size,
+                activation=arch.router_activation,
+            )
+            self.gen_moe_config = Cosmos3MoEConfig(
+                num_experts=arch.num_experts,
+                top_k=arch.gen_moe_top_k or arch.num_experts_per_tok,
+                intermediate_size=arch.moe_intermediate_size,
+                activation=arch.gen_router_activation,
+                use_correction_bias=arch.gen_use_correction_bias,
+                shared_expert_intermediate_size=(
+                    arch.gen_shared_expert_intermediate_size
+                ),
+            )
+            if get_tp_world_size() > 1:
+                logger.warning(
+                    "Cosmos3.5 routed experts are replicated across TP ranks; "
+                    "use HSDP to shard them."
+                )
+
         # Language model (UND pathway)
         self.language_model = Cosmos3LanguageModel(
             hidden_size=arch.hidden_size,
@@ -1271,13 +1346,14 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             qk_norm=arch.qk_norm_for_text,
             use_k_norm_und_for_gen=arch.use_und_k_norm_for_gen,
             quant_config=quant_config,
+            moe_config=self.und_moe_config,
         )
 
         # Latent projection layers - ReplicatedLinear for quantization support
         self.proj_in = ReplicatedLinear(
             self.patch_latent_dim,
             self.hidden_size,
-            bias=True,
+            bias=arch.enable_input_bias,
             quant_config=quant_config,
             prefix="proj_in",
         )
@@ -1295,7 +1371,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             self.audio_proj_in = ReplicatedLinear(
                 self.sound_dim,
                 self.hidden_size,
-                bias=True,
+                bias=arch.enable_input_bias,
                 quant_config=quant_config,
                 prefix="audio_proj_in",
             )
@@ -1306,22 +1382,32 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 quant_config=quant_config,
                 prefix="audio_proj_out",
             )
-            self.audio_modality_embed = nn.Parameter(torch.zeros(self.hidden_size))
+            self.audio_modality_embed = (
+                nn.Parameter(torch.zeros(self.hidden_size))
+                if arch.enable_sound_modality_embedding
+                else None
+            )
 
         if arch.action_gen:
             self.action_dim = arch.action_dim
             self.num_embodiment_domains = arch.num_embodiment_domains
-            self.action_proj_in = DomainAwareLinear(
+            self.action_proj_in = build_action_io_projector(
+                arch.action_io_projector_type,
                 self.action_dim,
                 self.hidden_size,
                 self.num_embodiment_domains,
             )
-            self.action_proj_out = DomainAwareLinear(
+            self.action_proj_out = build_action_io_projector(
+                arch.action_io_projector_type,
                 self.hidden_size,
                 self.action_dim,
                 self.num_embodiment_domains,
             )
-            self.action_modality_embed = nn.Parameter(torch.zeros(self.hidden_size))
+            self.action_modality_embed = (
+                nn.Parameter(torch.zeros(self.hidden_size))
+                if arch.enable_action_modality_embedding
+                else None
+            )
 
         # Timestep embedder
         self.time_embedder = Cosmos3TimestepEmbedder(
@@ -1330,6 +1416,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             timestep_scale=arch.timestep_scale,
             prefix="time_embedder",
             quant_config=quant_config,
+            bias=arch.enable_input_bias,
         )
 
         # Generation layers (GEN pathway)
@@ -1348,6 +1435,11 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                     quant_config=quant_config,
                     supported_attention_backends=self._supported_attention_backends,
                     cross_attention_cls=self._cross_attention_cls,
+                    **(
+                        {"moe_config": self.gen_moe_config}
+                        if self.gen_moe_config is not None
+                        else {}
+                    ),
                 )
                 for i in range(arch.num_hidden_layers)
             ]
@@ -1497,6 +1589,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                     device=device,
                     base_fps=self.base_fps,
                     temporal_compression_factor_sound=self.temporal_compression_factor_sound,
+                    sound_base_temporal_compression_factor=self.sound_base_temporal_compression_factor,
                 )
                 pos_dtype = torch.promote_types(v_pos.dtype, s_pos.dtype)
                 v_pos = torch.cat([v_pos.to(pos_dtype), s_pos.to(pos_dtype)], dim=1)
@@ -1736,12 +1829,15 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 hidden_gen = torch.cat([hidden_control, hidden_gen], dim=1)
 
             if action_latents is not None:
-                hidden_action = self.action_proj_in(
-                    action_latents.to(hidden_gen.dtype), action_domain_ids
+                hidden_action = apply_action_io_projector(
+                    self.action_proj_in,
+                    action_latents.to(hidden_gen.dtype),
+                    action_domain_ids,
                 )
-                hidden_action = hidden_action + self.action_modality_embed.to(
-                    hidden_action.dtype
-                )
+                if self.action_modality_embed is not None:
+                    hidden_action = hidden_action + self.action_modality_embed.to(
+                        hidden_action.dtype
+                    )
                 if action_noisy_mask is None:
                     hidden_action = hidden_action + time_embed.unsqueeze(1)
                 else:
@@ -1753,9 +1849,10 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             if sound_latents is not None:
                 packed_sound = sound_latents.permute(0, 2, 1).to(hidden_gen.dtype)
                 hidden_sound, _ = self.audio_proj_in(packed_sound)
-                hidden_sound = hidden_sound + self.audio_modality_embed.to(
-                    hidden_sound.dtype
-                )
+                if self.audio_modality_embed is not None:
+                    hidden_sound = hidden_sound + self.audio_modality_embed.to(
+                        hidden_sound.dtype
+                    )
                 hidden_sound = hidden_sound + time_embed.unsqueeze(1)
                 hidden_gen = torch.cat([hidden_gen, hidden_sound], dim=1)
 
@@ -1907,7 +2004,11 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         idx = video_start + s_video
         if action_frames > 0:
             action_hidden = hidden_gen[:, idx : idx + action_frames, :]
-            extra_outputs.append(self.action_proj_out(action_hidden, action_domain_ids))
+            extra_outputs.append(
+                apply_action_io_projector(
+                    self.action_proj_out, action_hidden, action_domain_ids
+                )
+            )
             idx += action_frames
         if sound_frames > 0:
             sound_hidden = hidden_gen[:, idx:, :]
@@ -1981,6 +2082,12 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             # so they don't reach the fused-linear concat below.
             if "_quantizer." in name:
                 continue
+            if self.und_moe_config is not None and name.endswith(
+                (".experts.gate_up_proj", ".experts.down_proj")
+            ):
+                # Checkpoint packs experts as [E, H, 2I] / [E, I, H]; the
+                # grouped GEMM wants [E, 2I, H] / [E, H, I], contiguous.
+                tensor = tensor.transpose(-2, -1).contiguous()
             target_name, merge_index, num_to_merge = mapping_fn(name)
             if num_to_merge is None:
                 yield target_name, tensor
