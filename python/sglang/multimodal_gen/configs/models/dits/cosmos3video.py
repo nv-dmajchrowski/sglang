@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig, DiTConfig
 
 
-def _build_cosmos3_param_names_mapping(gated_mlp: bool = True) -> dict:
+def _build_cosmos3_param_names_mapping(
+    gated_mlp: bool = True, use_moe: bool = False
+) -> dict:
     """Map diffusers-format Cosmos3 weights to the sglang model namespace.
 
     Source keys (diffusers transformer ckpt) → target keys (sglang model):
@@ -25,6 +27,13 @@ def _build_cosmos3_param_names_mapping(gated_mlp: bool = True) -> dict:
     ``mlp.{gate,up}_proj`` into a single ``gate_up_proj``; dense (squared-ReLU)
     checkpoints ship only ``mlp.{up,down}_proj``, which flow through the
     catch-all unchanged.
+
+    ``use_moe`` (Cosmos3.5) replaces both MLPs with sparse MoE blocks whose
+    checkpoint keys are ``mlp.{gate.weight,experts.gate_up_proj,experts.down_proj}``
+    (UND) and ``mlp_moe_gen.{gate.weight,expert_bias,experts.*,shared_expert.*}``
+    (GEN). The packed expert tensors are renamed to the grouped-GEMM parameter
+    names ``experts.w13_weight`` / ``experts.w2_weight``; the transpose they
+    need happens in ``Cosmos3OmniTransformer.preprocess_loaded_state_dict``.
 
     GEN patterns (`*_moe_gen`, `add_*`, `to_add_out`, `norm_added_*`) must
     precede the UND catch-all so the catch-all can't claim GEN keys.
@@ -69,7 +78,16 @@ def _build_cosmos3_param_names_mapping(gated_mlp: bool = True) -> dict:
         r"^layers\.(\d+)\.post_attention_layernorm_moe_gen\.(.*)$": r"gen_layers.\1.post_attention_layernorm.\2",
     }
 
-    if gated_mlp:
+    if use_moe:
+        for src, dst in (("gate_up_proj", "w13_weight"), ("down_proj", "w2_weight")):
+            mapping[rf"^layers\.(\d+)\.mlp_moe_gen\.experts\.{src}$"] = (
+                rf"gen_layers.\1.mlp.experts.{dst}"
+            )
+            mapping[rf"^layers\.(\d+)\.mlp\.experts\.{src}$"] = (
+                rf"language_model.layers.\1.mlp.experts.{dst}"
+            )
+
+    if gated_mlp and not use_moe:
         # GEN MLP gate/up merge into MergedColumnParallelLinear gate_up_proj.
         # Must precede the mlp_moe_gen catch-all below.
         mapping[r"^layers\.(\d+)\.mlp_moe_gen\.gate_proj\.(.*)$"] = (
@@ -104,7 +122,7 @@ def _build_cosmos3_param_names_mapping(gated_mlp: bool = True) -> dict:
         3,
     )
 
-    if gated_mlp:
+    if gated_mlp and not use_moe:
         # UND MLP gate/up merge into MergedColumnParallelLinear gate_up_proj.
         # Must precede the layers catch-all below.
         mapping[r"^layers\.(\d+)\.mlp\.gate_proj\.(.*)$"] = (
@@ -172,6 +190,31 @@ class Cosmos3VideoArchConfig(DiTArchConfig):
     sound_dim: int = 64
     sound_latent_fps: float = 25.0
     temporal_compression_factor_sound: int = 1
+    # Cosmos3.5: sound positions are rescaled onto the video token rate
+    # (base tokens/sec = base_fps / this factor). None keeps the base-fps rate.
+    sound_base_temporal_compression_factor: int | None = None
+
+    # Cosmos3.5 sparse MoE (both pathways). ``num_experts_per_tok`` and
+    # ``router_activation`` configure the UND router; the ``gen_*`` fields the
+    # GEN router, which also owns a shared expert and a selection-only bias.
+    backbone_type: str | None = None
+    use_moe: bool = False
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    router_activation: str = "softmax"
+    gen_moe_top_k: int | None = None
+    gen_router_activation: str = "softmax"
+    gen_use_correction_bias: bool = False
+    gen_shared_expert_intermediate_size: int | None = None
+
+    # Cosmos3.5 input projections drop their biases and the per-modality
+    # embeddings (the checkpoint carries neither).
+    enable_input_bias: bool = True
+    enable_action_modality_embedding: bool = True
+    enable_sound_modality_embedding: bool = True
+    # "domain_aware" | "shared_weight_bias" | "shared_weight_no_bias"
+    action_io_projector_type: str = "domain_aware"
 
     # Action modality
     action_gen: bool = False
@@ -215,7 +258,9 @@ class Cosmos3VideoArchConfig(DiTArchConfig):
         self.patch_latent_dim = (self.latent_patch_size**2) * self.latent_channel
         # The MLP weight layout depends on the activation, which the checkpoint
         # may override; rebuild the mapping after arch values are applied.
-        self.param_names_mapping = _build_cosmos3_param_names_mapping(self.gated_mlp)
+        self.param_names_mapping = _build_cosmos3_param_names_mapping(
+            self.gated_mlp, self.use_moe
+        )
 
 
 @dataclass
