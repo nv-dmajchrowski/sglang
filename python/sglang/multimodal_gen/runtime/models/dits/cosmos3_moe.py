@@ -9,7 +9,9 @@ renormalised to sum to one, SwiGLU experts, and an optional dense shared expert
 
 Expert weights are grouped ``[E, 2I, H]`` / ``[E, H, I]`` (gate then up on dim 1),
 the layout sglang's Triton ``fused_experts`` expects. The checkpoint stores
-``[E, H, 2I]`` / ``[E, I, H]``; the transpose happens in the transformer's
+``[E, H, 2I]`` / ``[E, I, H]``. The rank-local FSDP loader transposes each
+rank's expert slice (``rank_local_source_permutation``); the streaming loader
+gets a lazy transposed view from the transformer's
 ``preprocess_loaded_state_dict``. Experts are replicated across TP ranks (the
 hidden states are already replicated after each attention all-reduce) and are
 sharded on the expert dimension by FSDP/HSDP.
@@ -22,6 +24,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.tensor import DTensor
 
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.linear import (
@@ -32,6 +35,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 from sglang.srt.utils import add_prefix
 
 ROUTER_ACTIVATIONS = ("softmax", "sigmoid")
@@ -123,10 +127,17 @@ class Cosmos3SharedExpert(nn.Module):
 class Cosmos3GroupedExperts(nn.Module):
     """Grouped expert weights in the ``fused_experts`` layout."""
 
+    # Checkpoint dims in parameter order: the rank-local FSDP loader reads only
+    # this rank's experts in checkpoint layout and transposes that slice.
+    CHECKPOINT_PERMUTATION = (0, 2, 1)
+
     def __init__(
         self, num_experts: int, hidden_size: int, intermediate_size: int
     ) -> None:
         super().__init__()
+        self.num_experts = num_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
         self.w13_weight = nn.Parameter(
             torch.empty(num_experts, 2 * intermediate_size, hidden_size),
             requires_grad=False,
@@ -135,6 +146,93 @@ class Cosmos3GroupedExperts(nn.Module):
             torch.empty(num_experts, hidden_size, intermediate_size),
             requires_grad=False,
         )
+        for param in (self.w13_weight, self.w2_weight):
+            set_weight_attrs(
+                param, {"rank_local_source_permutation": self.CHECKPOINT_PERMUTATION}
+            )
+
+    def make_weights_contiguous_(self) -> None:
+        """Materialize transposed checkpoint views loaded without FSDP sharding."""
+        for name, param in self.named_parameters(recurse=False):
+            if isinstance(param.data, DTensor) or param.is_contiguous():
+                continue
+            setattr(
+                self,
+                name,
+                nn.Parameter(param.data.contiguous(), requires_grad=False),
+            )
+
+    def _forward_triton(
+        self,
+        tokens: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            fused_experts,
+        )
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        topk_output = StandardTopKOutput(
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            router_logits=torch.empty(0, device=tokens.device),
+        )
+        runner_config = MoeRunnerConfig(
+            num_experts=self.num_experts,
+            num_local_experts=self.num_experts,
+            hidden_size=self.hidden_size,
+            intermediate_size_per_partition=self.intermediate_size,
+            top_k=topk_ids.shape[1],
+            activation="silu",
+            is_gated=True,
+            inplace=False,
+            apply_router_weight_on_input=False,
+            routed_scaling_factor=None,
+            gate_up_interleaved=False,
+        )
+        return fused_experts(
+            tokens.contiguous(),
+            self.w13_weight,
+            self.w2_weight,
+            topk_output,
+            runner_config,
+        )
+
+    def _forward_torch(
+        self,
+        tokens: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        output = torch.zeros_like(tokens)
+        for expert_idx in range(self.num_experts):
+            token_idx, slot_idx = torch.where(topk_ids == expert_idx)
+            if token_idx.numel() == 0:
+                continue
+            gate, up = F.linear(
+                tokens[token_idx], self.w13_weight[expert_idx]
+            ).chunk(2, dim=-1)
+            out = F.linear(F.silu(gate) * up, self.w2_weight[expert_idx])
+            output.index_add_(
+                0,
+                token_idx,
+                out * topk_weights[token_idx, slot_idx, None].to(out.dtype),
+            )
+        return output
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        # A module call (not a parameter read) so an FSDP unit on the experts
+        # gathers them only around the grouped GEMM.
+        if tokens.is_cuda:
+            return self._forward_triton(tokens, topk_weights, topk_ids)
+        return self._forward_torch(tokens, topk_weights, topk_ids)
 
 
 class Cosmos3SparseMoE(nn.Module):
@@ -185,66 +283,6 @@ class Cosmos3SparseMoE(nn.Module):
             else None
         )
 
-    def _experts_triton(
-        self,
-        tokens: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
-            fused_experts,
-        )
-        from sglang.srt.layers.moe.topk import StandardTopKOutput
-
-        topk_output = StandardTopKOutput(
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            router_logits=torch.empty(0, device=tokens.device),
-        )
-        runner_config = MoeRunnerConfig(
-            num_experts=self.num_experts,
-            num_local_experts=self.num_experts,
-            hidden_size=self.hidden_size,
-            intermediate_size_per_partition=self.intermediate_size,
-            top_k=self.top_k,
-            activation="silu",
-            is_gated=True,
-            inplace=False,
-            apply_router_weight_on_input=False,
-            routed_scaling_factor=None,
-            gate_up_interleaved=False,
-        )
-        return fused_experts(
-            tokens.contiguous(),
-            self.experts.w13_weight,
-            self.experts.w2_weight,
-            topk_output,
-            runner_config,
-        )
-
-    def _experts_torch(
-        self,
-        tokens: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        output = torch.zeros_like(tokens)
-        for expert_idx in range(self.num_experts):
-            token_idx, slot_idx = torch.where(topk_ids == expert_idx)
-            if token_idx.numel() == 0:
-                continue
-            gate, up = F.linear(
-                tokens[token_idx], self.experts.w13_weight[expert_idx]
-            ).chunk(2, dim=-1)
-            out = F.linear(F.silu(gate) * up, self.experts.w2_weight[expert_idx])
-            output.index_add_(
-                0,
-                token_idx,
-                out * topk_weights[token_idx, slot_idx, None].to(out.dtype),
-            )
-        return output
-
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         original_shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, original_shape[-1])
@@ -252,11 +290,7 @@ class Cosmos3SparseMoE(nn.Module):
         topk_weights, topk_ids = cosmos3_route(
             router_logits, self.top_k, self.activation, self.expert_bias
         )
-        if tokens.is_cuda:
-            routed = self._experts_triton(tokens, topk_weights, topk_ids)
-        else:
-            routed = self._experts_torch(tokens, topk_weights, topk_ids)
-        out = routed.to(tokens.dtype)
+        out = self.experts(tokens, topk_weights, topk_ids).to(tokens.dtype)
         if self.shared_expert is not None:
             out = out + self.shared_expert(tokens)
         return out.reshape(original_shape)
