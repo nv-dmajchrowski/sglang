@@ -76,6 +76,10 @@ from sglang.srt.utils import add_prefix
 logger = init_logger(__name__)
 
 
+# Drops the LiDAR range-map projections that single-view exports still carry.
+LIDAR_PROJECTION_DROP_MAPPING = {r"^lidar_proj_(in|out)\.(.*)$": ""}
+
+
 def is_cosmos_layer(name: str, _module: object) -> bool:
     return is_module_list_entry_in(name, ("layers", "gen_layers"))
 
@@ -816,6 +820,7 @@ class Cosmos3CrossAttention(nn.Module):
         prefix: str = "",
         quant_config: QuantizationConfig | None = None,
         supported_attention_backends: set | None = None,
+        und_num_key_value_heads: int | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -823,6 +828,16 @@ class Cosmos3CrossAttention(nn.Module):
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
         self.tp_size = get_tp_world_size()
+        # The UND prefix joins the GEN K/V in one attention, so UND heads are
+        # repeated to the GEN count (each UND head serves a contiguous group).
+        und_num_key_value_heads = und_num_key_value_heads or num_key_value_heads
+        if num_key_value_heads % und_num_key_value_heads != 0:
+            raise ValueError(
+                "Cosmos3CrossAttention requires GEN num_key_value_heads to be a "
+                f"multiple of the UND count, got {num_key_value_heads=} "
+                f"{und_num_key_value_heads=}."
+            )
+        self.und_kv_repeats = num_key_value_heads // und_num_key_value_heads
         if num_attention_heads % self.tp_size != 0:
             raise ValueError(
                 "Cosmos3CrossAttention requires num_attention_heads divisible "
@@ -866,12 +881,15 @@ class Cosmos3CrossAttention(nn.Module):
 
         Args:
             hidden_states: [B, S_gen_local, hidden_size] visual tokens (may be sharded)
-            k_und: [B, S_und, H_kv_local, D] UND keys (replicated over SP)
-            v_und: [B, S_und, H_kv_local, D] UND values (replicated over SP)
+            k_und: [B, S_und, H_und_kv_local, D] UND keys (replicated over SP)
+            v_und: [B, S_und, H_und_kv_local, D] UND values (replicated over SP)
             cos_sin_cache: [B*S_gen_local, D] local rows of [cos, sin]
             rope_cache_positions: identity row positions into cos_sin_cache
         """
         batch_size, seq_len_gen = hidden_states.shape[:2]
+        if self.und_kv_repeats != 1:
+            k_und = k_und.repeat_interleave(self.und_kv_repeats, dim=2)
+            v_und = v_und.repeat_interleave(self.und_kv_repeats, dim=2)
 
         qkv, _ = self.to_qkv(hidden_states)
         qkv = qkv.view(
@@ -1072,6 +1090,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         supported_attention_backends: set | None = None,
         cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention,
         moe_config: Cosmos3MoEConfig | None = None,
+        und_num_key_value_heads: int | None = None,
     ):
         super().__init__()
         self.layer_idx = layer_idx
@@ -1084,6 +1103,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             prefix=add_prefix("cross_attention", prefix),
             quant_config=quant_config,
             supported_attention_backends=supported_attention_backends,
+            und_num_key_value_heads=und_num_key_value_heads,
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
@@ -1253,6 +1273,9 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
     # Multiview-AV sparse attention) without redeclaring the weight layout.
     _gen_layer_cls: type[nn.Module] = Cosmos3GenDecoderLayer
     _cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention
+    # Single-view exports of multiview-trained checkpoints still carry the
+    # LiDAR projections; only the sensor-aware variants build and load them.
+    _loads_lidar_projections: bool = False
 
     def __init__(
         self,
@@ -1267,6 +1290,9 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.num_hidden_layers = arch.num_hidden_layers
         self.num_attention_heads = arch.num_attention_heads
         self.num_key_value_heads = arch.num_key_value_heads
+        self.gen_num_key_value_heads = (
+            arch.gen_num_key_value_heads or arch.num_key_value_heads
+        )
         self.head_dim = arch.head_dim
         self.intermediate_size = arch.intermediate_size
         self.latent_patch_size = arch.latent_patch_size
@@ -1291,6 +1317,11 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         # The checkpoint may override the activation (and thus the MLP weight
         # layout), so bind the arch-derived mappings on the instance.
         self.param_names_mapping = arch.param_names_mapping
+        if not self._loads_lidar_projections:
+            self.param_names_mapping = {
+                **self.param_names_mapping,
+                **LIDAR_PROJECTION_DROP_MAPPING,
+            }
         self.reverse_param_names_mapping = arch.reverse_param_names_mapping
         self.lora_param_names_mapping = arch.lora_param_names_mapping
 
@@ -1439,7 +1470,8 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 self._gen_layer_cls(
                     hidden_size=arch.hidden_size,
                     num_attention_heads=arch.num_attention_heads,
-                    num_key_value_heads=arch.num_key_value_heads,
+                    num_key_value_heads=self.gen_num_key_value_heads,
+                    und_num_key_value_heads=arch.num_key_value_heads,
                     head_dim=arch.head_dim,
                     intermediate_size=arch.intermediate_size,
                     rms_norm_eps=arch.rms_norm_eps,
