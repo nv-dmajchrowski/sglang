@@ -988,6 +988,7 @@ class TestCosmos3OpenAIProtocol(unittest.TestCase):
                 self.assertNotIn("use_guardrails", request_cls.model_fields)
         for field_name in (
             "sound_duration",
+            "negative_metadata_mode",
             "use_duration_template",
             "use_resolution_template",
             "use_system_prompt",
@@ -2350,6 +2351,138 @@ class TestCosmos3DurationTemplateSuppression(unittest.TestCase):
     def test_prose_prompt_still_gets_the_duration_suffix(self):
         final = self._run_prompt_stage("A curious raccoon.", use_duration_template=True)
         self.assertIn("seconds long", final)
+
+
+class TestCosmos3NativePromptMetadata(unittest.TestCase):
+    """Prompts carry the metadata sentences native Cosmos3 inference appends.
+
+    Expected strings follow ``_format_prompt_with_template`` and the
+    ``cosmos3/defaults/<mode>/sample_args.json`` templates of native inference.
+    """
+
+    VIDEO_META = (
+        "The video is 7.9 seconds long and is of 24 FPS. "
+        "This video is of 480x832 resolution."
+    )
+
+    def _run(
+        self,
+        prompt,
+        negative_prompt,
+        *,
+        data_type=DataType.VIDEO,
+        num_frames=189,
+        batch_overrides=None,
+        config_overrides=None,
+    ):
+        seen = []
+
+        def fake_tokenize(prompt_text, *args, **kwargs):
+            seen.append(prompt_text)
+            return (
+                torch.zeros(1, 4, dtype=torch.long),
+                torch.ones(1, 4, dtype=torch.long),
+                4,
+            )
+
+        stage = Cosmos3TokenizationStage.__new__(Cosmos3TokenizationStage)
+        fields = dict(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            max_sequence_length=512,
+            use_duration_template=None,
+            use_resolution_template=None,
+            negative_metadata_mode=None,
+            use_system_prompt=None,
+            fps=24,
+            num_frames=num_frames,
+            height=480,
+            width=832,
+            data_type=data_type,
+            sampling_params=types.SimpleNamespace(action_mode=None),
+            extra={},
+        )
+        fields.update(batch_overrides or {})
+        batch = types.SimpleNamespace(**fields)
+        config = dict(
+            use_duration_template=True,
+            use_resolution_template=True,
+            negative_metadata_mode="same",
+            use_system_prompt=False,
+        )
+        config.update(config_overrides or {})
+        server_args = types.SimpleNamespace(
+            pipeline_config=types.SimpleNamespace(**config)
+        )
+        with (
+            mock.patch.object(stage, "_tokenize_prompt", fake_tokenize),
+            mock.patch.object(stage, "log_info"),
+        ):
+            stage.forward(batch, server_args)
+        return seen[0], seen[1]
+
+    def test_video_prompt_and_negative_get_native_metadata(self):
+        positive, negative = self._run("A curious raccoon.", "Blurry footage.")
+        self.assertEqual(positive, f"A curious raccoon. {self.VIDEO_META}")
+        self.assertEqual(negative, f"Blurry footage. {self.VIDEO_META}")
+
+    def test_prompt_without_final_period_is_joined_like_native(self):
+        positive, _ = self._run("  A curious raccoon  ", "")
+        self.assertEqual(positive, f"A curious raccoon. {self.VIDEO_META}")
+
+    def test_empty_negative_prompt_still_carries_metadata(self):
+        _, negative = self._run("A curious raccoon.", None)
+        self.assertEqual(negative, self.VIDEO_META)
+
+    def test_inverse_negative_metadata(self):
+        _, negative = self._run(
+            "A curious raccoon.",
+            "Blurry footage.",
+            batch_overrides={"negative_metadata_mode": "INVERSE"},
+        )
+        self.assertEqual(
+            negative,
+            "Blurry footage. The video is not 7.9 seconds long and is not of 24 FPS. "
+            "This video is not of 480x832 resolution.",
+        )
+
+    def test_none_negative_metadata_and_disabled_resolution_sentence(self):
+        positive, negative = self._run(
+            "A curious raccoon.",
+            "Blurry footage.",
+            batch_overrides={
+                "negative_metadata_mode": "none",
+                "use_resolution_template": False,
+            },
+        )
+        self.assertEqual(
+            positive,
+            "A curious raccoon. The video is 7.9 seconds long and is of 24 FPS.",
+        )
+        self.assertEqual(negative, "Blurry footage.")
+
+    def test_image_prompt_gets_image_resolution_only(self):
+        positive, negative = self._run(
+            "A red apple.", "", data_type=DataType.IMAGE, num_frames=1
+        )
+        self.assertEqual(positive, "A red apple. This image is of 480x832 resolution.")
+        self.assertEqual(negative, "This image is of 480x832 resolution.")
+
+    def test_structured_caption_keeps_json_but_negative_gets_metadata(self):
+        positive, negative = self._run(
+            json.dumps({"temporal_caption": "a cone melts"}), "Blurry footage."
+        )
+        self.assertEqual(json.loads(positive)["resolution"], {"H": 480, "W": 832})
+        self.assertNotIn("resolution.", positive)
+        self.assertEqual(negative, f"Blurry footage. {self.VIDEO_META}")
+
+    def test_unknown_negative_metadata_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "negative_metadata_mode"):
+            self._run(
+                "A curious raccoon.",
+                "",
+                batch_overrides={"negative_metadata_mode": "mirror"},
+            )
 
 
 class TestCosmos3SequenceSharding(unittest.TestCase):

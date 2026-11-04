@@ -48,6 +48,9 @@ class Cosmos3SimAutoConfig(Cosmos3Config):
     # The multiview tokenization stage owns prompt formatting (system prompt,
     # duration and resolution sentences, per-camera rig headers).
     use_duration_template: bool = True
+    # Prompt metadata as before native alignment of the base Cosmos3 prompts.
+    use_resolution_template: bool = False
+    negative_metadata_mode: str = "none"
     use_system_prompt: bool = True
     # Kernel behind the replay attention: "triton", "fa4", or None for the env
     # override / device default; the same switch as Cosmos3-Nano-Transfer-Auto.

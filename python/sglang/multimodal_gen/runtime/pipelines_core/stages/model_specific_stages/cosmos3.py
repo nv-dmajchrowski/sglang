@@ -101,14 +101,29 @@ from sglang.srt.utils.common import get_compiler_backend
 logger = init_logger(__name__)
 
 COSMOS3_DEFAULT_NEGATIVE_PROMPT = ""
+# Prompt metadata sentences, verbatim from the native Cosmos3 inference defaults
+# (``cosmos3/defaults/<mode>/sample_args.json``); training captions carry them.
 COSMOS3_DURATION_TEMPLATE = (
-    "The video is {duration:.1f} seconds long and is of {fps} FPS."
+    "The video is {duration:.1f} seconds long and is of {fps:.0f} FPS."
 )
+COSMOS3_VIDEO_RESOLUTION_TEMPLATE = "This video is of {height}x{width} resolution."
+COSMOS3_IMAGE_RESOLUTION_TEMPLATE = "This image is of {height}x{width} resolution."
+COSMOS3_INVERSE_DURATION_TEMPLATE = (
+    "The video is not {duration:.1f} seconds long and is not of {fps:.0f} FPS."
+)
+# Native uses the video wording for the inverse resolution sentence in every mode.
+COSMOS3_INVERSE_RESOLUTION_TEMPLATE = (
+    "This video is not of {height}x{width} resolution."
+)
+# How the negative prompt carries metadata: "none" leaves it unchanged, "same"
+# appends the positive sentences, "inverse" appends the negated ones.
+COSMOS3_NEGATIVE_METADATA_MODES = ("none", "same", "inverse")
+# Training-time system prompts, verbatim (including "give").
 COSMOS3_VIDEO_SYSTEM_PROMPT = (
-    "You are a helpful assistant who will generate videos from a given prompt."
+    "You are a helpful assistant who will generate videos from a give prompt."
 )
 COSMOS3_IMAGE_SYSTEM_PROMPT = (
-    "You are a helpful assistant who will generate images from a given prompt."
+    "You are a helpful assistant who will generate images from a give prompt."
 )
 
 # Per-mode flow-shift defaults, applied only when the request and pipeline
@@ -159,6 +174,81 @@ def _inject_caption_metadata(
         caption.pop("duration", None)
         caption.pop("fps", None)
     return json.dumps(caption)
+
+
+def _append_prompt_metadata(
+    prompt: str,
+    *,
+    num_frames: int,
+    fps: float,
+    height: int,
+    width: int,
+    duration_template: str | None,
+    resolution_template: str | None,
+    force_duration: bool = False,
+) -> str:
+    """Append the duration/fps and resolution sentences to a prose prompt.
+
+    Same string construction as native Cosmos3 inference
+    (``_format_prompt_with_template``): each sentence follows the prompt with
+    its trailing periods replaced by ``". "``. The duration sentence applies
+    to videos only, unless ``force_duration`` (inverse negative metadata).
+    """
+    prompt = prompt.strip()
+    if duration_template is not None and (num_frames > 1 or force_duration):
+        sentence = duration_template.format(duration=num_frames / fps, fps=fps)
+        prompt = prompt.rstrip(".") + ". " + sentence
+    prompt = prompt.strip()
+    if resolution_template is not None:
+        sentence = resolution_template.format(height=height, width=width)
+        prompt = prompt.rstrip(".") + ". " + sentence
+    return prompt
+
+
+def _negative_prompt_with_metadata(
+    negative_prompt: str,
+    mode: str,
+    *,
+    num_frames: int,
+    fps: float,
+    height: int,
+    width: int,
+    duration_template: str | None,
+    resolution_template: str | None,
+) -> str:
+    """Apply ``negative_metadata_mode`` the way native Cosmos3 inference does.
+
+    ``duration_template`` / ``resolution_template`` are the positive sentences
+    in use (``None`` when disabled); "inverse" swaps in the negated wording.
+    """
+    if mode not in COSMOS3_NEGATIVE_METADATA_MODES:
+        raise ValueError(
+            f"negative_metadata_mode must be one of {COSMOS3_NEGATIVE_METADATA_MODES}, "
+            f"got {mode!r}"
+        )
+    if mode == "none":
+        return negative_prompt
+    if mode == "inverse":
+        duration_template = (
+            COSMOS3_INVERSE_DURATION_TEMPLATE if duration_template else None
+        )
+        resolution_template = (
+            COSMOS3_INVERSE_RESOLUTION_TEMPLATE if resolution_template else None
+        )
+    return (
+        _append_prompt_metadata(
+            negative_prompt,
+            num_frames=num_frames,
+            fps=fps,
+            height=height,
+            width=width,
+            duration_template=duration_template,
+            resolution_template=resolution_template,
+            force_duration=mode == "inverse",
+        )
+        .lstrip(".")
+        .strip()
+    )
 
 
 def _resize_crop_pil(
@@ -704,6 +794,17 @@ class Cosmos3TokenizationStage(PipelineStage):
             use_duration_template = getattr(
                 server_args.pipeline_config, "use_duration_template", True
             )
+        use_resolution_template = getattr(batch, "use_resolution_template", None)
+        if use_resolution_template is None:
+            use_resolution_template = getattr(
+                server_args.pipeline_config, "use_resolution_template", True
+            )
+        negative_metadata_mode = getattr(batch, "negative_metadata_mode", None)
+        if negative_metadata_mode is None:
+            negative_metadata_mode = getattr(
+                server_args.pipeline_config, "negative_metadata_mode", "same"
+            )
+        negative_metadata_mode = str(negative_metadata_mode).strip().lower()
         use_system_prompt = getattr(batch, "use_system_prompt", None)
         if use_system_prompt is None:
             use_system_prompt = getattr(
@@ -717,9 +818,31 @@ class Cosmos3TokenizationStage(PipelineStage):
         system_prompt = (
             COSMOS3_IMAGE_SYSTEM_PROMPT if is_image_gen else COSMOS3_VIDEO_SYSTEM_PROMPT
         )
+        # Metadata sentences in use; T2I has no duration (native skips it for
+        # single frames) and its own resolution wording.
+        metadata = dict(
+            num_frames=num_frames,
+            fps=fps,
+            height=batch.height,
+            width=batch.width,
+            duration_template=(
+                COSMOS3_DURATION_TEMPLATE
+                if use_duration_template and not is_image_gen
+                else None
+            ),
+            resolution_template=(
+                (
+                    COSMOS3_IMAGE_RESOLUTION_TEMPLATE
+                    if is_image_gen
+                    else COSMOS3_VIDEO_RESOLUTION_TEMPLATE
+                )
+                if use_resolution_template
+                else None
+            ),
+        )
 
         # Action mode uses a structured JSON caption with neither a system
-        # prompt nor the duration suffix.
+        # prompt nor the metadata sentences.
         if getattr(batch.sampling_params, "action_mode", None) is not None:
             prompt = build_action_prompt(
                 prompt,
@@ -730,7 +853,6 @@ class Cosmos3TokenizationStage(PipelineStage):
                 batch.width,
             )
             use_system_prompt = False
-            use_duration_template = False
             self.log_info(f"Action prompt: {prompt}")
         else:
             structured_caption = _inject_caption_metadata(
@@ -738,16 +860,25 @@ class Cosmos3TokenizationStage(PipelineStage):
             )
             if structured_caption is not None:
                 # The metadata is already in the caption; appending the prose
-                # template too would state the duration twice.
+                # sentences too would state it twice.
                 prompt = structured_caption
-                use_duration_template = False
-
-        # Apply duration template if enabled (no temporal concept for T2I).
-        if use_duration_template and not is_image_gen and num_frames > 1:
-            duration = num_frames / fps
-            suffix = COSMOS3_DURATION_TEMPLATE.format(duration=duration, fps=fps)
-            prompt = f"{prompt} {suffix}"
-            self.log_info(f"Prompt with duration: '{prompt}'")
+            elif isinstance(prompt, list):
+                prompt = [_append_prompt_metadata(p, **metadata) for p in prompt]
+            else:
+                prompt = _append_prompt_metadata(prompt, **metadata)
+            # Native applies negative metadata to prose and structured prompts alike.
+            if isinstance(negative_prompt, list):
+                negative_prompt = [
+                    _negative_prompt_with_metadata(
+                        n, negative_metadata_mode, **metadata
+                    )
+                    for n in negative_prompt
+                ]
+            else:
+                negative_prompt = _negative_prompt_with_metadata(
+                    negative_prompt, negative_metadata_mode, **metadata
+                )
+            self.log_info(f"Prompt with metadata: '{prompt}'")
 
         # Tokenize prompts
         if isinstance(prompt, list) and not isinstance(negative_prompt, list):

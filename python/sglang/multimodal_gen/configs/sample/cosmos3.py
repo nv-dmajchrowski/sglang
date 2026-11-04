@@ -85,6 +85,9 @@ class Cosmos3SamplingParams(SamplingParams):
     use_duration_template: bool | None = None
     use_resolution_template: bool | None = None
     use_system_prompt: bool | None = None
+    # Metadata sentences carried by the negative prompt: "none", "same" or
+    # "inverse". ``None`` uses the pipeline default (native: "same").
+    negative_metadata_mode: str | None = None
     use_guardrails: bool | None = None
     sound_duration: float = 0.0
 
@@ -191,6 +194,7 @@ class Cosmos3SamplingParams(SamplingParams):
         return frozenset(
             {
                 "guidance_interval",
+                "negative_metadata_mode",
                 "use_duration_template",
                 "use_guardrails",
                 "use_resolution_template",
