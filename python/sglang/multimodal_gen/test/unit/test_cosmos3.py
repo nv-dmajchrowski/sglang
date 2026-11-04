@@ -11,6 +11,7 @@ from unittest import mock
 
 import numpy as np
 import torch
+import torchvision.transforms.functional as torchvision_functional
 from PIL import Image
 
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
@@ -69,6 +70,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     Cosmos3TimestepPreparationStage,
     Cosmos3TokenizationStage,
     _inject_caption_metadata,
+    _native_conditioning_image,
     _pad_transfer_frames,
     _resize_center_crop_uint8_cthw,
 )
@@ -2382,6 +2384,39 @@ class TestCosmos3NativePromptMetadata(unittest.TestCase):
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.version.hip is None, "requires CUDA"
 )
+class TestCosmos3NativeConditioningImage(unittest.TestCase):
+    """I2V conditioning pixels follow native ``load_conditioning_image``."""
+
+    def test_matching_size_is_lossless(self):
+        rng = np.random.default_rng(0)
+        pixels = rng.integers(0, 256, size=(8, 16, 3), dtype=np.uint8)
+        out = _native_conditioning_image(Image.fromarray(pixels), 8, 16)
+        expected = torch.from_numpy(pixels).permute(2, 0, 1).float() / 127.5 - 1.0
+        self.assertEqual(tuple(out.shape), (3, 8, 16))
+        self.assertTrue(torch.equal(out, expected))
+
+    def test_center_crop_uses_native_rounding(self):
+        # 20 -> 8 wide at scale 1: native crops columns round(6.0)=6 .. 14.
+        pixels = np.tile(np.arange(20, dtype=np.uint8)[None, :, None] * 10, (8, 1, 3))
+        out = _native_conditioning_image(Image.fromarray(pixels), 8, 8)
+        levels = ((out[0] + 1.0) * 127.5).round()
+        self.assertEqual(
+            levels[0].tolist(), [60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0]
+        )
+
+    def test_resize_is_antialiased_bilinear_on_uint8_levels(self):
+        rng = np.random.default_rng(1)
+        pixels = rng.integers(0, 256, size=(40, 70, 3), dtype=np.uint8)
+        out = _native_conditioning_image(Image.fromarray(pixels), 16, 24)
+        source = torch.from_numpy(pixels).permute(2, 0, 1).float().unsqueeze(0)
+        resized = torchvision_functional.resize(source, [16, 28], antialias=True)
+        expected = torchvision_functional.center_crop(resized, [16, 24])[0]
+        expected = expected.round().clamp(0, 255) / 127.5 - 1.0
+        self.assertTrue(torch.equal(out, expected))
+        levels = (out + 1.0) * 127.5
+        self.assertTrue(torch.allclose(levels, levels.round(), atol=1e-4))
+
+
 class TestCosmos3VideoPreprocess(CustomTestCase):
     def test_gpu_preprocess_switch(self):
         """CPU padding and deferred GPU padding preserve the same source pixels."""

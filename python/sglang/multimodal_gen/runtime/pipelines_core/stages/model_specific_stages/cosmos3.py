@@ -24,6 +24,7 @@ import PIL.Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torchvision.transforms.functional as TF
 
 from sglang.kernels import get_kernel
 from sglang.multimodal_gen.configs.sample.sampling_params import (
@@ -247,6 +248,25 @@ def _resize_crop_pil(
     left = (resize_w - target_w) // 2
     top = (resize_h - target_h) // 2
     return image.crop((left, top, left + target_w, top + target_h))
+
+
+def _native_conditioning_image(
+    image: PIL.Image.Image, target_h: int, target_w: int
+) -> torch.Tensor:
+    """I2V conditioning pixels as native Cosmos3 inference prepares them.
+
+    Aspect-preserving antialiased bilinear resize on float pixels, center
+    crop, rounding to uint8 levels, then ``[-1, 1]`` (``load_conditioning_image``
+    in the native ``cosmos3/vision.py``). Returns float32 ``[3, H, W]`` on CPU.
+    """
+    pixels = torch.from_numpy(np.array(image.convert("RGB")))
+    pixels = pixels.permute(2, 0, 1).float().unsqueeze(0)  # [1, 3, H, W]
+    orig_h, orig_w = pixels.shape[2], pixels.shape[3]
+    scale = max(target_w / orig_w, target_h / orig_h)
+    resize_h, resize_w = math.ceil(scale * orig_h), math.ceil(scale * orig_w)
+    pixels = TF.resize(pixels, [resize_h, resize_w], antialias=True)
+    pixels = TF.center_crop(pixels, [target_h, target_w])
+    return pixels[0].round().clamp(0, 255) / 127.5 - 1.0
 
 
 def _pil_to_normalized_tensor(image: PIL.Image.Image) -> torch.Tensor:
@@ -569,6 +589,13 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
             tensors: list[torch.Tensor] = []
             for src in image_sources:
                 image = load_image(src)
+                if not is_action_policy:
+                    tensors.append(
+                        _native_conditioning_image(image, target_h, target_w).to(
+                            get_local_torch_device()
+                        )
+                    )
+                    continue
                 scale = max(target_w / image.width, target_h / image.height)
                 width, height = (
                     math.ceil(scale * image.width),
