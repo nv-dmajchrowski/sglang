@@ -2512,9 +2512,6 @@ class TestCosmos3SequenceSharding(unittest.TestCase):
         self.assertIs(shard_sequence(tokens, 1, 0, dim=1, pad_last=False), tokens)
 
 
-@unittest.skipUnless(
-    torch.cuda.is_available() and torch.version.hip is None, "requires CUDA"
-)
 class TestCosmos3NativeConditioningImage(unittest.TestCase):
     """I2V conditioning pixels follow native ``load_conditioning_image``."""
 
@@ -2548,6 +2545,9 @@ class TestCosmos3NativeConditioningImage(unittest.TestCase):
         self.assertTrue(torch.allclose(levels, levels.round(), atol=1e-4))
 
 
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.version.hip is None, "requires CUDA"
+)
 class TestCosmos3VideoPreprocess(CustomTestCase):
     def test_gpu_preprocess_switch(self):
         """CPU padding and deferred GPU padding preserve the same source pixels."""
