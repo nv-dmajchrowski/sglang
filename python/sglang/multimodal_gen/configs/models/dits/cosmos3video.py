@@ -160,6 +160,9 @@ class Cosmos3VideoArchConfig(DiTArchConfig):
     num_hidden_layers: int = 36
     num_attention_heads: int = 32
     num_key_value_heads: int = 8  # GQA
+    # GEN-pathway K/V heads. Cosmos3.5 v1.2+ runs full MHA in the GEN tower
+    # while the UND tower keeps GQA; None means GEN shares the UND count.
+    gen_num_key_value_heads: int | None = None
     head_dim: int = 128
     intermediate_size: int = 12288
     # "relu2" selects a dense squared-ReLU MLP; anything else is SwiGLU.

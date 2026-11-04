@@ -25,10 +25,8 @@ from sglang.multimodal_gen.configs.sample.cosmos3 import (
     COSMOS3_EDGE_SUPPORTED_RESOLUTIONS,
     Cosmos3SamplingParams,
 )
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
-)
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.registry import (
     _PIPELINE_REGISTRY,
     _discover_and_register_pipelines,
@@ -61,6 +59,8 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
     compute_mrope_position_ids_action,
     compute_mrope_position_ids_sound,
     compute_mrope_position_ids_vision,
+    sequence_shard_padding,
+    shard_sequence,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
     Cosmos3DecodingStage,
@@ -1830,6 +1830,112 @@ class TestCosmos3Transfer(unittest.TestCase):
             )
 
 
+class TestCosmos3CfgParallelUndCache(unittest.TestCase):
+    """CFG ranks must miss the UND K/V cache in the same steps.
+
+    A miss runs the UND layers; with FSDP sharded across CFG ranks, a miss on
+    one rank only issues all-gathers the other ranks never match.
+    """
+
+    _MODULE = (
+        "sglang.multimodal_gen.runtime.pipelines_core.stages."
+        "model_specific_stages.cosmos3"
+    )
+    # 6 steps; a [400, 1000] window (the T2I default) covers steps 0-3.
+    _TIMESTEPS = [999.0, 800.0, 600.0, 400.0, 200.0, 50.0]
+
+    def _und_cache_misses(self, cfg_rank, guidance_interval):
+        """Run the denoising loop as one of 2 CFG ranks; return the steps that miss."""
+        stage = Cosmos3DenoisingStage.__new__(Cosmos3DenoisingStage)
+        cache = set()
+        misses = []
+
+        def fake_run(*, latents, cache_key, current_timestep, **_):
+            if cache_key not in cache:
+                cache.add(cache_key)
+                misses.append(current_timestep)
+            return torch.zeros_like(latents)
+
+        stage.transformer = mock.Mock(reset_cache=mock.Mock(side_effect=cache.clear))
+        stage._run_transformer = fake_run
+        stage.scheduler = mock.Mock(step=lambda noise_pred, t, latents, **_: (latents,))
+        stage.progress_bar = lambda iterable, **_: iterable
+        stage.log_info = lambda *_: None
+        stage.check_cancelled = lambda _: None
+        stage._logged_parallel_config = True
+        stage._logged_cfg_split = True
+        stage._current_batch_is_warmup = False
+
+        text = torch.zeros(1, 4, dtype=torch.long)
+        batch = types.SimpleNamespace(
+            sampling_params=types.SimpleNamespace(
+                guidance_interval=guidance_interval, control_guidance=1.0
+            ),
+            extra={
+                "cond_text_ids": text,
+                "cond_text_mask": torch.ones_like(text),
+                "uncond_text_ids": text,
+                "uncond_text_mask": torch.ones_like(text),
+                "cond_text_seq_len": 4,
+                "uncond_text_seq_len": 4,
+                "video_shape": (1, 1, 1),
+            },
+            latents=torch.zeros(1, 1, 1, 1, 1),
+            audio_latents=None,
+            timesteps=torch.tensor(self._TIMESTEPS),
+            guidance_scale=4.0,
+            generator=None,
+            seed=None,
+            scheduler=None,
+            rollout=False,
+            profile=False,
+            is_warmup=False,
+        )
+        server_args = types.SimpleNamespace(
+            enable_cfg_parallel=True, pipeline_config=None
+        )
+        patches = {
+            "get_classifier_free_guidance_rank": cfg_rank,
+            "get_classifier_free_guidance_world_size": 2,
+            "get_sp_world_size": 1,
+            "rollout_step_kwargs": {},
+            "prepare_rollout_if_enabled": None,
+            "init_rollout_env_if_enabled": None,
+            "finalize_rollout_if_enabled": None,
+        }
+        with contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(
+                    mock.patch(f"{self._MODULE}.{name}", return_value=value)
+                )
+            # Identity: each rank keeps its own partial sum.
+            stack.enter_context(
+                mock.patch(
+                    f"{self._MODULE}.cfg_model_parallel_all_reduce",
+                    side_effect=lambda x: x,
+                )
+            )
+            stage._denoise_once(batch, server_args)
+        return misses
+
+    def test_ranks_miss_und_cache_in_same_steps(self):
+        cases = {
+            # CFG on throughout (T2V/I2V): one UND pass per rank, no resets.
+            "always_on": (None, [0]),
+            # T2I default: CFG split ends at step 4, where every rank runs "cond".
+            # Rank 1 has only cached "uncond".
+            "window_ends": ((400.0, 1000.0), [0, 4]),
+            # CFG split starts at step 3, where rank 1 first needs "uncond".
+            "window_starts": ((0.0, 500.0), [0, 3]),
+        }
+        for name, (interval, expected) in cases.items():
+            with self.subTest(name):
+                rank0 = self._und_cache_misses(0, interval)
+                rank1 = self._und_cache_misses(1, interval)
+                self.assertEqual(rank0, rank1)
+                self.assertEqual(rank0, expected)
+
+
 class TestCosmos3DomainAwareLinear(unittest.TestCase):
     """Per-domain action projection."""
 
@@ -2381,6 +2487,31 @@ class TestCosmos3NativePromptMetadata(unittest.TestCase):
             )
 
 
+class TestCosmos3SequenceSharding(unittest.TestCase):
+    def test_sequence_sharding_helpers(self):
+        """Every GEN modality (video, control, action, sound) rides one pad-and-
+        shard rule under Ulysses: tokens pad with zeros, RoPE positions pad by
+        repeating the last entry, each rank gets one contiguous chunk, and
+        degree 1 returns the input itself."""
+        self.assertEqual(sequence_shard_padding(10, 1), 0)
+        self.assertEqual(sequence_shard_padding(10, 4), 2)
+        self.assertEqual(sequence_shard_padding(12, 4), 0)
+        tokens = torch.arange(10.0).view(1, 10, 1)
+        self.assertEqual(
+            shard_sequence(tokens, 4, 0, dim=1, pad_last=False).flatten().tolist(),
+            [0.0, 1.0, 2.0],
+        )
+        self.assertEqual(
+            shard_sequence(tokens, 4, 3, dim=1, pad_last=False).flatten().tolist(),
+            [9.0, 0.0, 0.0],
+        )
+        positions = torch.arange(10).view(1, 1, 10).expand(3, 1, 10)
+        last = shard_sequence(positions, 4, 3, dim=2, pad_last=True)
+        self.assertEqual(last.shape, (3, 1, 3))
+        self.assertEqual(last[0, 0].tolist(), [9, 9, 9])
+        self.assertIs(shard_sequence(tokens, 1, 0, dim=1, pad_last=False), tokens)
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.version.hip is None, "requires CUDA"
 )
@@ -2455,6 +2586,47 @@ class TestCosmos3VideoPreprocess(CustomTestCase):
                 self.assertEqual(actual.shape, (1, 3, 45 if force_cpu else 5, 24, 40))
                 outputs.append(actual[:, :, :5].cpu())
         self.assertTrue(torch.equal(outputs[0], outputs[1]))
+
+    def test_vae_cache_key(self):
+        """Video content and VAE settings distinguish Cosmos3 cache entries."""
+        from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+
+        from sglang.multimodal_gen.runtime.cache import conditioning
+
+        class VAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = types.SimpleNamespace(
+                    latents_mean=[0, 0, 0], latents_std=[1, 1, 1]
+                )
+                self.calls = 0
+                self.use_tiling = False
+
+            @conditioning.cached_vae_encode
+            def encode(self, pixels):
+                self.calls += 1
+                mean = pixels * (2 if self.use_tiling else 1)
+                return DiagonalGaussianDistribution(
+                    torch.cat([mean, torch.zeros_like(mean)], dim=1)
+                )
+
+        stage = Cosmos3LatentPreparationStage.__new__(Cosmos3LatentPreparationStage)
+        stage.vae = VAE().eval()
+        cache = conditioning.ConditioningCache(1024 * 1024)
+        video = torch.zeros(1, 3, 5, 16, 16, device="cuda")
+        video[:, :, 0] = 1
+        with torch.no_grad(), cache.scope():
+            self.assertTrue(torch.equal(stage._vae_encode(video), video))
+            hit = stage._vae_encode(video.clone())
+            self.assertTrue(torch.equal(hit, video))
+            self.assertEqual(stage.vae.calls, 1)
+            changed = video.clone()
+            changed[:, :, -1] = 0.5
+            self.assertTrue(torch.equal(stage._vae_encode(changed), changed))
+            self.assertEqual(stage.vae.calls, 2)
+            stage.vae.use_tiling = True
+            self.assertTrue(torch.equal(stage._vae_encode(video), video * 2))
+            self.assertEqual(stage.vae.calls, 3)
 
 
 if __name__ == "__main__":

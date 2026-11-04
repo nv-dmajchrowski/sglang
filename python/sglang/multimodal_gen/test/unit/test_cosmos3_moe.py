@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the Cosmos3.5 sparse-MoE DiT pieces (CPU only)."""
 
+import contextlib
 import types
+from unittest import mock
 
 import pytest
 import torch
@@ -10,6 +12,7 @@ from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
     Cosmos3VideoArchConfig,
     _build_cosmos3_param_names_mapping,
 )
+from sglang.multimodal_gen.runtime.layers import linear
 from sglang.multimodal_gen.runtime.loader.rank_local_checkpoint import permute_shape
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_moe import (
@@ -18,7 +21,14 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_moe import (
     Cosmos3SparseMoE,
     cosmos3_route,
 )
+from sglang.multimodal_gen.runtime.models.dits import cosmos3video
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_multiview import (
+    Cosmos3MultiviewTransformer,
+)
 from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
+    LIDAR_PROJECTION_DROP_MAPPING,
+    Cosmos3CrossAttention,
+    Cosmos3OmniTransformer,
     compute_mrope_position_ids_sound,
 )
 
@@ -197,3 +207,97 @@ def test_sound_mrope_base_tcf_matches_i4_sequence_packing_test():
     )
     torch.testing.assert_close(none_ids[0], torch.tensor([4.0, 5.0, 6.0, 7.0]))
     torch.testing.assert_close(four_ids[0], torch.tensor([4.0, 4.25, 4.5, 4.75]))
+
+
+# --- GEN-tower MHA (Cosmos3.5 v1.2+: GEN K/V heads != UND K/V heads) ---
+
+
+class _RecordingAttention:
+    """Stands in for USPAttention: plain SDPA over [UND prefix | GEN suffix]."""
+
+    def __init__(self, **_kwargs):
+        self.prefix = None
+
+    def forward_with_replicated_kv_prefix(self, q, k_prefix, v_prefix, k, v):
+        self.prefix = (k_prefix, v_prefix)
+        k = torch.cat([k_prefix, k], dim=1).transpose(1, 2)
+        v = torch.cat([v_prefix, v], dim=1).transpose(1, 2)
+        out = torch.nn.functional.scaled_dot_product_attention(q.transpose(1, 2), k, v)
+        return out.transpose(1, 2)
+
+
+@contextlib.contextmanager
+def _single_rank_cross_attention():
+    with (
+        mock.patch.object(linear, "get_tp_group", return_value=object()),
+        mock.patch.object(linear, "get_group_size", return_value=1),
+        mock.patch.object(linear, "get_group_rank", return_value=0),
+        mock.patch.object(cosmos3video, "get_tp_world_size", return_value=1),
+        mock.patch.object(cosmos3video, "get_sp_world_size", return_value=1),
+        mock.patch.object(cosmos3video, "USPAttention", _RecordingAttention),
+    ):
+        yield
+
+
+def test_gen_mha_cross_attention_repeats_und_kv_per_head_group():
+    hidden, heads, head_dim, und_kv = 32, 8, 4, 2
+    with _single_rank_cross_attention():
+        attn = Cosmos3CrossAttention(
+            hidden_size=hidden,
+            num_attention_heads=heads,
+            num_key_value_heads=heads,
+            head_dim=head_dim,
+            und_num_key_value_heads=und_kv,
+        )
+    # The GEN projections are full MHA, so the checkpoint's add_k/add_v_proj
+    # ([heads * head_dim, hidden]) load into the K/V shards as-is.
+    assert attn.to_qkv.output_sizes == [heads * head_dim] * 3
+    assert attn.und_kv_repeats == heads // und_kv
+    torch.manual_seed(0)
+    for param in attn.parameters():
+        param.data.normal_()
+
+    seq_gen, seq_und = 5, 3
+    k_und = torch.randn(1, seq_und, und_kv, head_dim)
+    v_und = torch.randn(1, seq_und, und_kv, head_dim)
+    cos_sin = torch.cat(
+        [torch.ones(seq_gen, head_dim // 2), torch.zeros(seq_gen, head_dim // 2)], -1
+    )
+    out = attn(
+        torch.randn(1, seq_gen, hidden),
+        k_und,
+        v_und,
+        cos_sin,
+        torch.arange(seq_gen),
+        use_fused_qk_norm_rope=False,
+    )
+
+    assert out.shape == (1, seq_gen, hidden)
+    k_prefix, v_prefix = attn.attn.prefix
+    # Query head h reads UND K/V head h // repeats, as GQA does.
+    group = heads // und_kv
+    for h in range(heads):
+        torch.testing.assert_close(k_prefix[:, :, h], k_und[:, :, h // group])
+        torch.testing.assert_close(v_prefix[:, :, h], v_und[:, :, h // group])
+
+
+def test_gen_kv_heads_must_be_a_multiple_of_und_kv_heads():
+    with _single_rank_cross_attention(), pytest.raises(ValueError, match="multiple"):
+        Cosmos3CrossAttention(
+            hidden_size=24,
+            num_attention_heads=6,
+            num_key_value_heads=6,
+            head_dim=4,
+            und_num_key_value_heads=4,
+        )
+
+
+def test_single_view_model_drops_lidar_projections():
+    mapping = get_param_names_mapping(
+        {**_build_cosmos3_param_names_mapping(True, True), **LIDAR_PROJECTION_DROP_MAPPING}
+    )
+    for name in ("lidar_proj_in.weight", "lidar_proj_out.weight", "lidar_proj_out.bias"):
+        assert mapping(name)[0] == ""
+    assert mapping("action_proj_in.weight")[0] == "action_proj_in.weight"
+    assert not Cosmos3OmniTransformer._loads_lidar_projections
+    assert Cosmos3MultiviewTransformer._loads_lidar_projections

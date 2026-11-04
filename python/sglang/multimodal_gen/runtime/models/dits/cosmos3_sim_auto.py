@@ -325,6 +325,7 @@ class Cosmos3SimAutoTransformer(Cosmos3OmniTransformer):
     """Cosmos3 Nano multiview weights driven as a chunk-causal world model."""
 
     _gen_layer_cls = Cosmos3SimAutoGenDecoderLayer
+    _loads_lidar_projections = True
 
     def __init__(
         self,
