@@ -49,6 +49,9 @@ class CosmosDreamsConfig(Cosmos3Config):
     # The Dreams stages own prompt formatting (training-time JSON caption); the
     # Cosmos3 system prompt and duration suffix were not used in training.
     use_duration_template: bool = False
+    # Prompt metadata as before native alignment of the base Cosmos3 prompts.
+    use_resolution_template: bool = False
+    negative_metadata_mode: str = "none"
     use_system_prompt: bool = False
 
     # Largest canvas admitted per request (height * width).

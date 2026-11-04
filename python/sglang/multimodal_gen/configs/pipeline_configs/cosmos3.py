@@ -136,6 +136,10 @@ class Cosmos3Config(PipelineConfig):
     # Pipeline-level (not sampling) knobs.
     max_sequence_length: int = 4096
     use_duration_template: bool = True
+    # Native Cosmos3 inference appends a resolution sentence to every prompt and
+    # gives the negative prompt the same metadata (negative_prompt_keep_metadata).
+    use_resolution_template: bool = True
+    negative_metadata_mode: str = "same"
     use_system_prompt: bool = False
 
     # Filesystem path to dataset-derived action stats (JSON) for action
