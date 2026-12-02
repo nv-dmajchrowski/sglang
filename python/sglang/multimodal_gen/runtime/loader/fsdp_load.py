@@ -26,6 +26,7 @@ from torch.distributed.fsdp import (
 )
 from torch.nn.modules.module import _IncompatibleKeys
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
 from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
     owned_by_other_stage,
@@ -266,6 +267,32 @@ def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
         register_fsdp_forward_method(model, name)
 
 
+def serialize_fsdp_unshards(modules: list[nn.Module]) -> None:
+    """Keep at most one of ``modules`` unsharded at a time.
+
+    FSDP2 lets the CPU run ahead and all-gather the next unit while the
+    current one still computes, so two units are live at the peak. For units
+    as large as an MoE layer's experts that second copy is what overflows
+    HBM. Each module's unshard waits (on the CPU) until the previous one's
+    forward has finished on the GPU; smaller units in between still prefetch.
+    """
+    last_done = [None]
+
+    def _wait_for_previous(_module, _args):
+        if last_done[0] is not None:
+            last_done[0].synchronize()
+
+    def _record_done(_module, _args, _output):
+        event = torch.get_device_module().Event()
+        event.record()
+        last_done[0] = event
+
+    for module in modules:
+        # prepend: run before FSDP2's own pre-forward hook issues the all-gather.
+        module.register_forward_pre_hook(_wait_for_previous, prepend=True)
+        module.register_forward_hook(_record_done)
+
+
 # TODO(PY): add compile option
 def maybe_load_fsdp_model(
     model_cls: type[nn.Module],
@@ -384,10 +411,12 @@ def maybe_load_fsdp_model(
         weight_postprocess_device = None
 
     if use_fsdp:
+        # fully_shard swaps in fresh DTensor params; keep the loader metadata.
         model._pre_fsdp_weight_loader_params = {
             n: p
             for n, p in model.named_parameters()
             if getattr(p, "weight_loader", None)
+            or getattr(p, "rank_local_source_permutation", None)
         }
         device_mesh = init_device_mesh(
             current_platform.device_type,
@@ -405,6 +434,15 @@ def maybe_load_fsdp_model(
             pin_cpu_memory=pin_cpu_memory,
         )
         register_fsdp_entrypoints(model)
+        serial_conditions = getattr(model, "_fsdp_serial_unshard_conditions", ())
+        if serial_conditions:
+            serialize_fsdp_unshards(
+                [
+                    m
+                    for n, m in model.named_modules()
+                    if any(condition(n, m) for condition in serial_conditions)
+                ]
+            )
 
     param_names_mapping_fn = get_param_names_mapping(
         model.param_names_mapping, valid_target_names=set(model.state_dict())
@@ -415,12 +453,19 @@ def maybe_load_fsdp_model(
     bnb_quant_states = None
     preconverted_state_dict = None
     is_bnb_quantized = _is_bitsandbytes_quant_config(init_params.get("quant_config"))
+    # A model whose preprocess hook only rewrites layouts the rank-local reader
+    # expresses through param attributes (or only touches quantized checkpoints,
+    # which that reader rejects) may opt in with supports_rank_local_fsdp_load.
+    preprocess_allows_rank_local = preprocess_loaded_state_dict is None or getattr(
+        model, "supports_rank_local_fsdp_load", False
+    )
     if (
         not weight_load_plan.load_full_state_dict_on_device
         and use_fsdp
         and weight_dir_list
         and weights_iterator is None
-        and preprocess_loaded_state_dict is None
+        and preprocess_allows_rank_local
+        and envs.SGLANG_DIFFUSION_ENABLE_RANK_LOCAL_FSDP_LOAD
         and checkpoint_key_filter is None
         and not is_bnb_quantized
     ):
@@ -867,9 +912,11 @@ def load_model_from_full_model_state_dict(
             if cpu_offload and not is_fsdp_model:
                 sharded_tensor = sharded_tensor.cpu()
         else:
+            # Preprocess hooks may yield strided views (e.g. transposed expert
+            # weights); distribute_tensor scatters contiguous chunks.
             full_tensor = full_tensor.to(
                 device=checkpoint_load_device, dtype=target_dtype
-            )
+            ).contiguous()
             actual_param = rank_local_checkpoint.get_param_for_weight_loading(
                 model, param_dict, target_param_name
             )

@@ -132,6 +132,68 @@ sglang serve \
 
 For distilled I2V, replace the model path with `nvidia/Cosmos3-Super-Image2Video-4Step`. SGLang detects both checkpoints from `scheduler/scheduler_config.json`, uses the checkpoint's fixed four-step sigma schedule, and forces `guidance_scale=1.0`. Do not tune `num_inference_steps` or `flow_shift` for these checkpoints.
 
+### Cosmos3.5 MoE checkpoints
+
+Cosmos3.5 replaces every MLP in both pathways with a 128-expert, top-8 sparse
+MoE. The transformer config (`backbone_type: cosmos3_5_qwen_3_vl_moe`) selects
+the MoE layers, so no architecture flag is needed. Routed experts are
+replicated across TP ranks; always shard them with FSDP/HSDP. Ultra has 4 KV
+heads, so keep `--ulysses-degree` at 4 or below and add ring parallelism for
+larger sequence-parallel groups.
+
+| Checkpoint | Size (BF16) | Layout |
+| --- | --- | --- |
+| Cosmos3.5 Super | 116 GB DiT, 48 layers, hidden 2048 | 4 GPUs, HSDP shard 4 (validated on H100) |
+| Cosmos3.5 Ultra | 941 GB DiT, 94 layers, hidden 4096 | 8 x H200 or 2 x 8 x H200 (not yet validated) |
+
+```bash Command
+# Super: 4 GPUs.
+sglang serve \
+  --model-path /path/to/Cosmos3.5-Super \
+  --num-gpus 4 \
+  --use-fsdp-inference \
+  --hsdp-shard-dim 4
+```
+
+Ultra on one 8 x H200 node keeps about 110 GiB of weight shards per GPU:
+
+```bash Command
+sglang serve \
+  --model-path /path/to/Cosmos3.5-Ultra \
+  --num-gpus 8 \
+  --use-fsdp-inference \
+  --hsdp-shard-dim 8 \
+  --cfg-parallel-size 2 \
+  --ulysses-degree 4 \
+  --dit-cpu-offload false \
+  --dit-layerwise-offload false
+```
+
+Across two 8 x H200 nodes, shard the weights over all 16 GPUs (about 55 GiB
+per GPU) and run the same command on both nodes with its node rank; only node
+0 serves HTTP:
+
+```bash Command
+sglang serve \
+  --model-path /path/to/Cosmos3.5-Ultra \
+  --num-gpus 16 \
+  --nnodes 2 \
+  --node-rank 0 \
+  --dist-init-addr NODE0_HOST:PORT \
+  --use-fsdp-inference \
+  --hsdp-shard-dim 16 \
+  --cfg-parallel-size 2 \
+  --ulysses-degree 4 \
+  --ring-degree 2 \
+  --dit-cpu-offload false \
+  --dit-layerwise-offload false
+```
+
+FSDP loading reads only each rank's slice of the checkpoint (about 941 GB /
+`--hsdp-shard-dim` per rank), so every node needs access to the full
+checkpoint directory. Set `SGLANG_DIFFUSION_ENABLE_RANK_LOCAL_FSDP_LOAD=0` to
+stream the full checkpoint on every rank instead.
+
 ### Simulation and multiview checkpoints
 
 These checkpoints use native pipelines with checkpoint-specific conditioning:

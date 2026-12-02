@@ -266,6 +266,7 @@ class Cosmos3MultiviewTransformer(Cosmos3OmniTransformer):
     """Cosmos3 Nano weights with packed sensor items and request-local attention caches."""
 
     _cross_attention_cls = Cosmos3MultiviewCrossAttention
+    _loads_lidar_projections = True
 
     def __init__(
         self,

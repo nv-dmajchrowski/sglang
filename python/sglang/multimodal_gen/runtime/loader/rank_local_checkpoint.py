@@ -20,6 +20,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import _scan_safetensors_files
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -268,6 +271,57 @@ def _resolve_tp_shard_dim(
     return False, None
 
 
+def get_rank_local_source_permutation(
+    actual_param: torch.nn.Parameter | None,
+) -> tuple[int, ...] | None:
+    """Dims of the checkpoint tensor, in target order: target == source.permute(p)."""
+    if actual_param is None:
+        return None
+    return actual_param.__dict__.get("rank_local_source_permutation")
+
+
+def permute_shape(
+    shape: tuple[int, ...], permutation: tuple[int, ...]
+) -> tuple[int, ...]:
+    return tuple(shape[dim] for dim in permutation)
+
+
+def _inverse_permutation(permutation: tuple[int, ...]) -> tuple[int, ...]:
+    inverse = [0] * len(permutation)
+    for target_dim, source_dim in enumerate(permutation):
+        inverse[source_dim] = target_dim
+    return tuple(inverse)
+
+
+def read_permuted_rank_local_tensor(
+    sources: list[SafetensorsSource],
+    handles: dict[str, Any],
+    local_shape: tuple[int, ...],
+    global_offset: tuple[int, ...],
+    permutation: tuple[int, ...],
+) -> torch.Tensor:
+    """Read only the source-layout slice backing a target-layout shard, then permute it."""
+    inverse = _inverse_permutation(permutation)
+    source_local_shape = permute_shape(local_shape, inverse)
+    source_offset = permute_shape(global_offset, inverse)
+    source_slice = read_rank_local_tensor(
+        sources, handles, source_local_shape, source_offset
+    )
+    return source_slice.permute(permutation).contiguous()
+
+
+def _supports_fsdp_rank_local_load(actual_param: torch.nn.Parameter) -> bool:
+    weight_loader = actual_param.__dict__.get("weight_loader")
+    # FSDP rank-local loading runs at TP=1 after an exact checkpoint/param shape
+    # match, where a vocab-parallel embedding's loader is a plain copy.
+    if isinstance(weight_loader, MethodType) and isinstance(
+        weight_loader.__self__, VocabParallelEmbedding
+    ):
+        return True
+    supported, _ = _resolve_tp_shard_dim(actual_param)
+    return supported
+
+
 def read_fsdp_rank_local_tensor(
     sources: list[SafetensorsSource],
     handles: dict[str, Any],
@@ -275,7 +329,12 @@ def read_fsdp_rank_local_tensor(
     local_shape: tuple[int, ...],
     global_offset: tuple[int, ...],
     transform: Callable[[torch.Tensor], torch.Tensor] | None,
+    source_permutation: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
+    if source_permutation is not None:
+        return read_permuted_rank_local_tensor(
+            sources, handles, local_shape, global_offset, source_permutation
+        )
     if transform is None:
         return read_rank_local_tensor(
             sources,
@@ -590,31 +649,44 @@ def try_load_rank_local_fsdp_state_dict(
 
     param_dict = dict(model.named_parameters())
     rank_local_transforms: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {}
+    source_permutations: dict[str, tuple[int, ...]] = {}
 
     for target_param_name, sources in sources_by_target.items():
         meta_param = meta_sd.get(target_param_name)
+        if meta_param is None:
+            return None
+        actual_param = get_param_for_weight_loading(
+            model,
+            param_dict,
+            target_param_name,
+        )
+        source_permutation = get_rank_local_source_permutation(actual_param)
         assembled_shape = assembled_source_shape(sources)
-        if meta_param is None or assembled_shape != tuple(meta_param.shape):
+        if assembled_shape is None:
+            return None
+        if source_permutation is not None:
+            # Merged sources concatenate on source dim 0, which must stay dim 0.
+            if len(sources) > 1 and source_permutation[0] != 0:
+                return None
+            assembled_shape = permute_shape(assembled_shape, source_permutation)
+        if assembled_shape != tuple(meta_param.shape):
             return None
         if meta_param.dtype in QUANTIZED_DTYPES:
             return None
         if any(source.dtype in _QUANTIZED_SAFETENSORS_DTYPES for source in sources):
             return None
 
-        actual_param = get_param_for_weight_loading(
-            model,
-            param_dict,
-            target_param_name,
-        )
         if actual_param is None:
+            continue
+        if source_permutation is not None:
+            source_permutations[target_param_name] = source_permutation
             continue
         rank_local_transform = actual_param.__dict__.get("rank_local_weight_transform")
         if rank_local_transform is not None:
             rank_local_transforms[target_param_name] = rank_local_transform
             continue
 
-        supported, _ = _resolve_tp_shard_dim(actual_param)
-        if not supported:
+        if not _supports_fsdp_rank_local_load(actual_param):
             logger.info(
                 "Falling back from rank-local FSDP checkpoint loading for "
                 "custom weight loader: %s",
@@ -654,6 +726,7 @@ def try_load_rank_local_fsdp_state_dict(
                 local_shape=tuple(local_shape),
                 global_offset=tuple(global_offset),
                 transform=rank_local_transforms.get(target_param_name),
+                source_permutation=source_permutations.get(target_param_name),
             )
             local_param_sd[target_param_name] = (
                 LocalFSDPShard(tensor) if is_sharded else tensor

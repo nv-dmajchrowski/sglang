@@ -11,6 +11,7 @@ from unittest import mock
 
 import numpy as np
 import torch
+import torchvision.transforms.functional as torchvision_functional
 from PIL import Image
 
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
@@ -82,6 +83,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     Cosmos3TimestepPreparationStage,
     Cosmos3TokenizationStage,
     _inject_caption_metadata,
+    _native_conditioning_image,
     _pad_transfer_frames,
     _resize_center_crop_uint8_cthw,
 )
@@ -1153,6 +1155,7 @@ class TestCosmos3OpenAIProtocol(unittest.TestCase):
                 self.assertNotIn("use_guardrails", request_cls.model_fields)
         for field_name in (
             "sound_duration",
+            "negative_metadata_mode",
             "use_duration_template",
             "use_resolution_template",
             "use_system_prompt",
@@ -2797,6 +2800,138 @@ class TestCosmos3DurationTemplateSuppression(unittest.TestCase):
         self.assertIn("seconds long", final)
 
 
+class TestCosmos3NativePromptMetadata(unittest.TestCase):
+    """Prompts carry the metadata sentences native Cosmos3 inference appends.
+
+    Expected strings follow ``_format_prompt_with_template`` and the
+    ``cosmos3/defaults/<mode>/sample_args.json`` templates of native inference.
+    """
+
+    VIDEO_META = (
+        "The video is 7.9 seconds long and is of 24 FPS. "
+        "This video is of 480x832 resolution."
+    )
+
+    def _run(
+        self,
+        prompt,
+        negative_prompt,
+        *,
+        data_type=DataType.VIDEO,
+        num_frames=189,
+        batch_overrides=None,
+        config_overrides=None,
+    ):
+        seen = []
+
+        def fake_tokenize(prompt_text, *args, **kwargs):
+            seen.append(prompt_text)
+            return (
+                torch.zeros(1, 4, dtype=torch.long),
+                torch.ones(1, 4, dtype=torch.long),
+                4,
+            )
+
+        stage = Cosmos3TokenizationStage.__new__(Cosmos3TokenizationStage)
+        fields = dict(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            max_sequence_length=512,
+            use_duration_template=None,
+            use_resolution_template=None,
+            negative_metadata_mode=None,
+            use_system_prompt=None,
+            fps=24,
+            num_frames=num_frames,
+            height=480,
+            width=832,
+            data_type=data_type,
+            sampling_params=types.SimpleNamespace(action_mode=None),
+            extra={},
+        )
+        fields.update(batch_overrides or {})
+        batch = types.SimpleNamespace(**fields)
+        config = dict(
+            use_duration_template=True,
+            use_resolution_template=True,
+            negative_metadata_mode="same",
+            use_system_prompt=False,
+        )
+        config.update(config_overrides or {})
+        server_args = types.SimpleNamespace(
+            pipeline_config=types.SimpleNamespace(**config)
+        )
+        with (
+            mock.patch.object(stage, "_tokenize_prompt", fake_tokenize),
+            mock.patch.object(stage, "log_info"),
+        ):
+            stage.forward(batch, server_args)
+        return seen[0], seen[1]
+
+    def test_video_prompt_and_negative_get_native_metadata(self):
+        positive, negative = self._run("A curious raccoon.", "Blurry footage.")
+        self.assertEqual(positive, f"A curious raccoon. {self.VIDEO_META}")
+        self.assertEqual(negative, f"Blurry footage. {self.VIDEO_META}")
+
+    def test_prompt_without_final_period_is_joined_like_native(self):
+        positive, _ = self._run("  A curious raccoon  ", "")
+        self.assertEqual(positive, f"A curious raccoon. {self.VIDEO_META}")
+
+    def test_empty_negative_prompt_still_carries_metadata(self):
+        _, negative = self._run("A curious raccoon.", None)
+        self.assertEqual(negative, self.VIDEO_META)
+
+    def test_inverse_negative_metadata(self):
+        _, negative = self._run(
+            "A curious raccoon.",
+            "Blurry footage.",
+            batch_overrides={"negative_metadata_mode": "INVERSE"},
+        )
+        self.assertEqual(
+            negative,
+            "Blurry footage. The video is not 7.9 seconds long and is not of 24 FPS. "
+            "This video is not of 480x832 resolution.",
+        )
+
+    def test_none_negative_metadata_and_disabled_resolution_sentence(self):
+        positive, negative = self._run(
+            "A curious raccoon.",
+            "Blurry footage.",
+            batch_overrides={
+                "negative_metadata_mode": "none",
+                "use_resolution_template": False,
+            },
+        )
+        self.assertEqual(
+            positive,
+            "A curious raccoon. The video is 7.9 seconds long and is of 24 FPS.",
+        )
+        self.assertEqual(negative, "Blurry footage.")
+
+    def test_image_prompt_gets_image_resolution_only(self):
+        positive, negative = self._run(
+            "A red apple.", "", data_type=DataType.IMAGE, num_frames=1
+        )
+        self.assertEqual(positive, "A red apple. This image is of 480x832 resolution.")
+        self.assertEqual(negative, "This image is of 480x832 resolution.")
+
+    def test_structured_caption_keeps_json_but_negative_gets_metadata(self):
+        positive, negative = self._run(
+            json.dumps({"temporal_caption": "a cone melts"}), "Blurry footage."
+        )
+        self.assertEqual(json.loads(positive)["resolution"], {"H": 480, "W": 832})
+        self.assertNotIn("resolution.", positive)
+        self.assertEqual(negative, f"Blurry footage. {self.VIDEO_META}")
+
+    def test_unknown_negative_metadata_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "negative_metadata_mode"):
+            self._run(
+                "A curious raccoon.",
+                "",
+                batch_overrides={"negative_metadata_mode": "mirror"},
+            )
+
+
 class TestCosmos3SequenceSharding(unittest.TestCase):
     def test_sequence_sharding_helpers(self):
         """Every GEN modality (video, control, action, sound) rides one pad-and-
@@ -2820,6 +2955,39 @@ class TestCosmos3SequenceSharding(unittest.TestCase):
         self.assertEqual(last.shape, (3, 1, 3))
         self.assertEqual(last[0, 0].tolist(), [9, 9, 9])
         self.assertIs(shard_sequence(tokens, 1, 0, dim=1, pad_last=False), tokens)
+
+
+class TestCosmos3NativeConditioningImage(unittest.TestCase):
+    """I2V conditioning pixels follow native ``load_conditioning_image``."""
+
+    def test_matching_size_is_lossless(self):
+        rng = np.random.default_rng(0)
+        pixels = rng.integers(0, 256, size=(8, 16, 3), dtype=np.uint8)
+        out = _native_conditioning_image(Image.fromarray(pixels), 8, 16)
+        expected = torch.from_numpy(pixels).permute(2, 0, 1).float() / 127.5 - 1.0
+        self.assertEqual(tuple(out.shape), (3, 8, 16))
+        self.assertTrue(torch.equal(out, expected))
+
+    def test_center_crop_uses_native_rounding(self):
+        # 20 -> 8 wide at scale 1: native crops columns round(6.0)=6 .. 14.
+        pixels = np.tile(np.arange(20, dtype=np.uint8)[None, :, None] * 10, (8, 1, 3))
+        out = _native_conditioning_image(Image.fromarray(pixels), 8, 8)
+        levels = ((out[0] + 1.0) * 127.5).round()
+        self.assertEqual(
+            levels[0].tolist(), [60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0]
+        )
+
+    def test_resize_is_antialiased_bilinear_on_uint8_levels(self):
+        rng = np.random.default_rng(1)
+        pixels = rng.integers(0, 256, size=(40, 70, 3), dtype=np.uint8)
+        out = _native_conditioning_image(Image.fromarray(pixels), 16, 24)
+        source = torch.from_numpy(pixels).permute(2, 0, 1).float().unsqueeze(0)
+        resized = torchvision_functional.resize(source, [16, 28], antialias=True)
+        expected = torchvision_functional.center_crop(resized, [16, 24])[0]
+        expected = expected.round().clamp(0, 255) / 127.5 - 1.0
+        self.assertTrue(torch.equal(out, expected))
+        levels = (out + 1.0) * 127.5
+        self.assertTrue(torch.allclose(levels, levels.round(), atol=1e-4))
 
 
 @unittest.skipUnless(
