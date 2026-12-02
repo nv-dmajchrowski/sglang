@@ -261,6 +261,7 @@ class TestCosmos3EditRequestContract(unittest.TestCase):
         self.assertEqual((sp.max_pixels, sp.padding_constant), (1024 * 1024, 32))
         self.assertFalse(sp.use_duration_template)
         self.assertFalse(sp.use_resolution_template)
+        self.assertEqual(sp.negative_metadata_mode, "none")
         # The output follows the source; the stage fills the size in.
         self.assertIsNone(sp.width)
         self.assertIsNone(sp.height)

@@ -820,9 +820,11 @@ class Cosmos3SamplingParams(SamplingParams):
         self.prompt = resolve_edit_prompt(self.prompt, self.editing_instruction)
         defaults = COSMOS3_EDIT_DEFAULTS[self.edit_mode]
         recipe: dict[str, Any] = {
-            # The editing captions carry no metadata sentences.
+            # The editing captions carry no metadata sentences and the negative
+            # caption is empty (negative_metadata_mode "none").
             "use_duration_template": False,
             "use_resolution_template": False,
+            "negative_metadata_mode": "none",
             "guidance_interval": None,
             "max_pixels": defaults.max_pixels,
             "padding_constant": defaults.padding_constant,
