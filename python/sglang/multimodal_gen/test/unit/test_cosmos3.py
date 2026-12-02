@@ -2402,6 +2402,8 @@ class TestCosmos3Transfer(unittest.TestCase):
             negative_prompt="",
             max_sequence_length=512,
             use_duration_template=None,
+            use_resolution_template=False,
+            negative_metadata_mode="none",
             use_system_prompt=None,
             fps=30,
             num_frames=41,

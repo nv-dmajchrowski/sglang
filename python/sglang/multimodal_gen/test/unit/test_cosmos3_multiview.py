@@ -1817,6 +1817,8 @@ class TestPerViewCaptions(unittest.TestCase):
             is_warmup=True,
             sampling_params=Cosmos3MultiviewSamplingParams(edge={}),
             extra={
+                # The emphasis is a transfer sentence: the request carries controls.
+                multiview_stage.EXTRA_CONTROL_PIXELS: torch.zeros(1),
                 multiview_stage.EXTRA_LIDAR_FRAMES: None,
                 multiview_stage.EXTRA_CAMERAS: self.CAMERAS,
                 multiview_stage.EXTRA_VIEW_PROMPTS: ["A car.", "Trees."],

@@ -668,7 +668,7 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
         if self.lidar is not None:
             self.resolved_lidar()
         hint = self.resolved_transfer_hint()
-        if self.lidar is not None and self.multiview is not None and hint != "wsm":
+        if self.lidar is not None and hint != "wsm":
             raise ValueError(
                 f"Joint camera/LiDAR transfer requires the wsm hint, got {hint!r}."
             )

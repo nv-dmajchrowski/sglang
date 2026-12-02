@@ -322,7 +322,7 @@ def resolve_raw_action_dim(
 
 # Modes whose action stream may start with the predicted frame-0 initial-state
 # row a0 (Image2Action); forward dynamics and policy never carry it.
-INITIAL_STATE_ACTION_MODES = frozenset({ACTION_MODE_INVERSE_DYNAMICS})
+INITIAL_STATE_ACTION_MODES = frozenset({ACTION_MODE_INVERSE_DYNAMICS, ACTION_MODE_WAM})
 # Action modes whose conditioning input can be bucket-fitted (action_resolution).
 ACTION_INPUT_FIT_MODES = frozenset(ACTION_MODES)
 
@@ -509,6 +509,7 @@ ACTION_MODE_DESCRIPTIONS: dict[str, str] = {
     ACTION_MODE_POLICY: "Predict future action given the image.",
     ACTION_MODE_FORWARD_DYNAMICS: "Predict the future video given the image and action.",
     ACTION_MODE_INVERSE_DYNAMICS: "Predict the underlying action given the video.",
+    ACTION_MODE_WAM: "Predict the future video and action given the image.",
 }
 
 

@@ -386,7 +386,7 @@ class Cosmos3SamplingParams(SamplingParams):
     padding_constant: int | None = None
     edit_mode: str | None = None
     # Image2Action: the action stream carries num_frames rows and row 0 is the
-    # predicted frame-0 pose a0 (start_frame_offset 0). inverse_dynamics only.
+    # predicted frame-0 pose a0 (start_frame_offset 0). inverse_dynamics and wam.
     predict_initial_state: bool = False
     # Server-side stats (JSON) that de-normalize the a0 row; never a request field.
     action_initial_state_stats_path: str | None = None
