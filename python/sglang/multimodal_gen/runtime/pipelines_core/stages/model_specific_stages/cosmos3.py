@@ -71,9 +71,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding i
     streamed_video_output_path,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_action import (
+    ACTION_IMAGE_MODES,
     ACTION_MODE_FORWARD_DYNAMICS,
     ACTION_MODE_INVERSE_DYNAMICS,
-    ACTION_MODE_POLICY,
+    ACTION_MODE_WAM,
     ACTION_MODES,
     EMBODIMENT_TO_DOMAIN_ID,
     build_action_prompt,
@@ -449,8 +450,8 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
     """Load, aspect-resize, and center-crop the conditioning input.
 
     For I2V: writes ``[1, 3, H, W]`` to ``batch.preprocessed_image``. Batched
-    policy requests write ``[B, 3, H, W]``; regular visual generation remains
-    single-image conditioned.
+    policy / wam action requests write ``[B, 3, H, W]``; regular visual
+    generation remains single-image conditioned.
     For V2V: writes ``[1, 3, T_in, H, W]`` to ``batch.preprocessed_video``.
     For transfer: writes ``[1, 3, T, H, W]`` control pixels to
     ``batch.extra["preprocessed_control"]`` (independent of I2V / V2V).
@@ -608,12 +609,12 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
 
         image_path = batch.image_path
         video_path = batch.video_path
-        is_action_policy = (
-            batch.data_type == DataType.ACTION
-            and getattr(batch.sampling_params, "action_mode", None)
-            == ACTION_MODE_POLICY
+        # policy and wam share the observation-image preprocessing, so the two
+        # modes see identical conditioning on every endpoint.
+        is_action_image = (
+            getattr(batch.sampling_params, "action_mode", None) in ACTION_IMAGE_MODES
         )
-        if isinstance(image_path, list) and not is_action_policy:
+        if isinstance(image_path, list) and not is_action_image:
             image_path = image_path[0] if image_path else None
         if isinstance(video_path, list):
             video_path = video_path[0] if video_path else None
@@ -648,7 +649,7 @@ class Cosmos3ImagePreprocessStage(PipelineStage):
             tensors: list[torch.Tensor] = []
             for src in image_sources:
                 image = load_image(src)
-                if not is_action_policy:
+                if not is_action_image:
                     tensors.append(
                         _native_conditioning_image(image, target_h, target_w).to(
                             get_local_torch_device()
@@ -927,8 +928,12 @@ class Cosmos3TokenizationStage(PipelineStage):
                 fps,
                 batch.height,
                 batch.width,
+                format_prompt_as_json=batch.sampling_params.format_prompt_as_json,
             )
             use_system_prompt = False
+            # Native action requests carry no negative caption, so the
+            # unconditional branch encodes the empty caption.
+            negative_prompt = batch.negative_prompt or ""
             self.log_info(f"Action prompt: {prompt}")
         else:
             if edit_plan is not None:
@@ -1996,13 +2001,11 @@ class Cosmos3DenoisingStage(PipelineStage):
         # control-dropped forward), so it can drive CFG parallel on its own.
         any_control_cfg = control_latents is not None and control_guidance != 1.0
 
+        # Action and sound predictions ride in the same per-branch output tuple,
+        # so CFG parallel reduces them with the video prediction.
         enable_cfg_parallel = server_args.enable_cfg_parallel and (
             do_cfg or any_control_cfg
         )
-        if action_latents is not None and enable_cfg_parallel:
-            raise NotImplementedError(
-                "Cosmos3 action generation does not support CFG parallel yet"
-            )
 
         # Use separate scheduler instances for action/sound: UniPC keeps a
         # per-call output history sized to the last sample, so video (5D),
@@ -2957,6 +2960,27 @@ class Cosmos3DecodingStage(PipelineStage):
         )
         return audio, audio_sample_rate
 
+    def _decode_action_video(self, batch: Req) -> np.ndarray:
+        """The wam video of an action-payload request: uint8 ``[B, T, H, W, 3]``."""
+        with self.use_declared_component(component_name="vae", module=self.vae):
+            with (
+                torch.no_grad(),
+                use_vae_fast_path(
+                    self.vae,
+                    quality_allows(batch.sampling_params.quality, "lossless"),
+                ),
+            ):
+                video = self._postprocess_tensor(self._decode_latents(batch.latents))
+        frames = (video * 255).clamp_(0, 255).to(torch.uint8)
+        frames = frames.permute(0, 2, 3, 4, 1).cpu().numpy()
+        if self._guardrails and batch.use_guardrails is not False:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_guardrails import (
+                check_video_safety,
+            )
+
+            frames = check_video_safety(frames)
+        return frames
+
     @staticmethod
     def _postprocess_video_np(video: torch.Tensor, is_image_gen: bool) -> np.ndarray:
         if is_image_gen:
@@ -3041,6 +3065,10 @@ class Cosmos3DecodingStage(PipelineStage):
                     "num_frames": batch.num_frames,
                 },
             }
+            if action_metadata["action_mode"] == ACTION_MODE_WAM:
+                frames = self._decode_action_video(batch)
+                payload["video"] = frames[0] if frames.shape[0] == 1 else frames
+                payload["fps"] = batch.fps
             return OutputBatch(
                 output=[payload],
                 action_pred=action_pred,
