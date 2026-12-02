@@ -22,10 +22,13 @@ input JSON::
       "lidar": {"control_path": "hdmap_rangemap.safetensors"}
     }
 
-A WSM ``control_path`` on every view selects transfer; omitting it on every
-view selects i4's hint-less multiview generation (the target cameras alone, no
-control item, no transfer system prompt). ``vision_path`` (an RGB still or clip)
-is optional; on every camera it selects image-to-video (a still, or
+A pre-computed ``control_path`` on every view selects transfer; omitting it on
+every view selects i4's hint-less multiview generation (the target cameras
+alone, no control item, no transfer system prompt). A transfer request names its
+one control hint at the top level (``wsm``, ``edge``, ``blur``, ``depth`` or
+``seg``: ``{}`` or ``{"weight": ...}``; ``wsm`` when none is given), which the
+control-emphasis sentence names. ``vision_path`` (an RGB still or clip) is
+optional; on every camera it selects image-to-video (a still, or
 ``condition_video_as_image``) or video-to-video (a clip, two clean latent
 frames); on some cameras only it selects view completion, which i4 admits for
 transfer requests only. Every camera takes its caption in ``views[].prompt``.
@@ -48,8 +51,11 @@ from typing import Any
 import msgspec
 
 from sglang.multimodal_gen.configs.sample.cosmos3 import (
+    COSMOS3_TRANSFER_HINT_KEYS,
     Cosmos3SamplingParams,
+    Cosmos3TransferHint,
     _parse_request_value,
+    parse_transfer_hint_object,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -261,7 +267,7 @@ def validate_multiview_request(multiview: Any) -> list[dict[str, Any]]:
             not isinstance(control, str) or not control.strip()
         ):
             raise ValueError(
-                f"multiview.views[{index}].control_path must be a pre-computed WSM "
+                f"multiview.views[{index}].control_path must be a pre-computed "
                 "control clip path."
             )
         vision = _view_value(view, "vision")
@@ -275,7 +281,7 @@ def validate_multiview_request(multiview: Any) -> list[dict[str, Any]]:
     controls_present = [_view_value(view, "control") is not None for view in views]
     if any(controls_present) and not all(controls_present):
         raise ValueError(
-            "Cosmos3 multiview WSM control_path must be supplied for every view or "
+            "Cosmos3 multiview control_path must be supplied for every view or "
             "none (none selects hint-less multiview generation)."
         )
     camera_keys = [view.get("camera_key") for view in views]
@@ -414,8 +420,9 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
 
     # Per-camera inputs; see the module docstring for the schema.
     multiview: dict[str, Any] | None = None
-    # The only supported control hint. ``{}``/``true`` select it explicitly;
-    # None is accepted because every view already carries a WSM control clip.
+    # The one control hint (``wsm`` / ``edge`` / ``blur`` / ``depth`` / ``seg``,
+    # inherited fields): ``{}``/``true`` or ``{"weight": ...}``; the per-view
+    # clips carry the controls. None everywhere selects ``wsm``.
     wsm: Any = None
     # Joint camera/LiDAR: one prepared HD-map range-map control clip.
     lidar: dict[str, Any] | None = None
@@ -442,6 +449,8 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
     # Captions are read per camera from multiview.views[].prompt, so the video
     # API must not require the top-level prompt.
     prompt_optional = True
+    # Not single-view transfer: frames follow num_frames per camera.
+    _single_view_transfer = False
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
@@ -604,6 +613,52 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
             else bool(self.emphasize_control_in_prompt)
         )
 
+    def resolve_transfer_hints(self) -> list[Cosmos3TransferHint]:
+        """The request's one control hint, as imaginaire4 admits it for multiview.
+
+        Exactly one hint; its controls come from ``multiview.views[*].control_path``,
+        so a hint-level ``control_path`` is refused. Without a hint the request is
+        WSM transfer (every view already carries a control clip).
+        """
+        objects = [
+            parse_transfer_hint_object(key, getattr(self, key))
+            for key in COSMOS3_TRANSFER_HINT_KEYS
+            if getattr(self, key) is not None
+        ]
+        named = list(dict.fromkeys(self._resolve_control_hints()))
+        if objects and named:
+            raise ValueError(
+                "Cosmos3 multiview takes its control hint either as a top-level hint "
+                "object or as control_hint, not both."
+            )
+        if len(objects) > 1 or len(named) > 1:
+            raise ValueError(
+                "Multiview transfer inference currently supports one transfer "
+                "hint/control tensor."
+            )
+        if self.control_weight is not None:
+            raise ValueError(
+                "Cosmos3 multiview takes the control weight as <hint>.weight, not "
+                "control_weight."
+            )
+        if objects:
+            hint = objects[0]
+            if hint.control_path is not None:
+                raise ValueError(
+                    "Multiview transfer inference uses per-view control_path; do not "
+                    f"also set {hint.key}.control_path."
+                )
+        else:
+            hint = Cosmos3TransferHint(key=named[0] if named else "wsm")
+        if hint.weight <= 0:
+            raise ValueError(
+                f"Cosmos3 multiview {hint.key}.weight must be positive, got {hint.weight}."
+            )
+        return [hint]
+
+    def resolved_transfer_hint(self) -> str:
+        return str(self.resolve_transfer_hints()[0].key)
+
     # -- Validation and adjustment ------------------------------------------
 
     def _validate(self) -> None:
@@ -612,12 +667,11 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
             validate_multiview_request(self.multiview)
         if self.lidar is not None:
             self.resolved_lidar()
-        if self.wsm is not None and self.wsm is not True:
-            if not isinstance(self.wsm, dict) or set(self.wsm) - {"weight"}:
-                raise ValueError(
-                    "Cosmos3 multiview WSM controls are supplied per view; the "
-                    "top-level wsm must be true or an empty object."
-                )
+        hint = self.resolved_transfer_hint()
+        if self.lidar is not None and self.multiview is not None and hint != "wsm":
+            raise ValueError(
+                f"Joint camera/LiDAR transfer requires the wsm hint, got {hint!r}."
+            )
         if self.resolution is not None:
             normalize_multiview_resolution(self.resolution)
         normalize_multiview_aspect_ratio(self.aspect_ratio)
@@ -861,9 +915,13 @@ class Cosmos3MultiviewSamplingParams(Cosmos3SamplingParams):
             return
         views = self.resolve_views()
         has_control = views[0].control is not None
-        if not has_control and self.wsm is not None:
+        has_hint = bool(self._resolve_control_hints()) or any(
+            getattr(self, key) is not None for key in COSMOS3_TRANSFER_HINT_KEYS
+        )
+        if not has_control and has_hint:
             raise ValueError(
-                "Cosmos3 multiview wsm requires a control_path on every view."
+                f"Cosmos3 multiview {self.resolved_transfer_hint()} requires a "
+                "control_path on every view."
             )
         known = [view.vision is not None for view in views]
         if any(known) and not all(known) and not has_control:
