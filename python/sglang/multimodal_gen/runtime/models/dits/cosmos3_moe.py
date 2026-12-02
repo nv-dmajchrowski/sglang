@@ -36,7 +36,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
-from sglang.srt.utils import add_prefix
+from sglang.srt.layers.utils.common import add_prefix
 
 ROUTER_ACTIVATIONS = ("softmax", "sigmoid")
 
