@@ -7,14 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from transformers import (
-    Cohere2Config,
-    Gemma2Config,
-    Gemma3TextConfig,
-    LlamaConfig,
-    Qwen3_5Config,
-)
-
+from sglang.srt.configs.cosmos4 import Cosmos4TextConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -33,11 +26,38 @@ from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_spl
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from transformers import (
+    Cohere2Config,
+    Gemma2Config,
+    Gemma3TextConfig,
+    LlamaConfig,
+    Qwen3_5Config,
+)
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestHybridLayerIds(CustomTestCase):
+    def test_cosmos4_258k_attention_schedule(self):
+        full_layers = list(range(5, 90, 6)) + [93]
+        config = Cosmos4TextConfig(
+            dtype="bfloat16",
+            layer_types=[
+                "full_attention" if layer in full_layers else "sliding_attention"
+                for layer in range(94)
+            ],
+        )
+        with TemporaryDirectory() as path:
+            config.save_pretrained(path)
+            model_config = ModelConfig(path, trust_remote_code=False)
+
+        self.assertEqual(model_config.hf_config.architectures, ["Cosmos4ForCausalLM"])
+        self.assertEqual(model_config.full_attention_layer_ids, full_layers)
+        self.assertEqual(len(model_config.swa_attention_layer_ids), 78)
+        self.assertTrue(model_config.has_attention_sinks)
+        self.assertFalse(model_config.hf_text_config.full_attention_rope)
+        self.assertFalse(model_config.is_multimodal)
+
     def test_layer_type_architectures(self):
         config = SimpleNamespace(
             num_hidden_layers=4,

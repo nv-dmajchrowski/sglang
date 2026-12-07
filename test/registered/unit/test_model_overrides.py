@@ -500,6 +500,19 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         set_global_server_args_for_scheduler(server_args)
         return get_server_args()
 
+    def test_cosmos4_resolves_triton_backends(self):
+        with override_platform(is_cuda=True, is_sm100=True):
+            args = self._construct(
+                "Cosmos4ForCausalLM",
+                "cosmos4_text",
+                config_extra={
+                    "head_dim": 16,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                },
+            )
+        self.assertEqual(self._resolved(args, "attention_backend"), "triton")
+        self.assertEqual(self._resolved(args, "moe_runner_backend"), "triton")
+
     def test_explicit_extra_buffer_without_mamba_state_fails_fast(self):
         with self.assertRaisesRegex(ValueError, "needs mamba state"):
             self._construct(

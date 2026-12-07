@@ -1133,6 +1133,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        if obj.contains_mm_input():
+            model_config = getattr(self, "model_config", None)
+            hf_config = getattr(model_config, "hf_config", None)
+            if getattr(hf_config, "model_type", None) == "cosmos4_text":
+                raise ValueError("The Cosmos4 text checkpoint only supports text input.")
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
